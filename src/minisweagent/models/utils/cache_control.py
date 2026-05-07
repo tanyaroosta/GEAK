@@ -4,10 +4,13 @@ from typing import Literal
 
 
 def _get_content_text(entry: dict) -> str:
-    if isinstance(entry["content"], str):
-        return entry["content"]
-    assert len(entry["content"]) == 1, "Expected single message in content"
-    return entry["content"][0]["text"]
+    content = entry.get("content", "")
+    if isinstance(content, str):
+        return content
+    if content is None:
+        return ""
+    assert len(content) == 1, "Expected single message in content"
+    return content[0]["text"]
 
 
 def _clear_cache_control(entry: dict) -> None:
@@ -18,6 +21,13 @@ def _clear_cache_control(entry: dict) -> None:
 
 
 def _set_cache_control(entry: dict) -> None:
+    """Attach Claude-style ``cache_control`` to the **content part**, not the message root.
+
+    OpenAI-compatible chat-completions clients (and ``maybe_transform`` in the OpenAI
+    SDK) drop unknown top-level keys on tool messages. A message-level
+    ``cache_control`` on ``role: tool`` therefore never reaches SaFE / LiteLLM; only
+    markers on content parts are forwarded.
+    """
     if not isinstance(entry["content"], list):
         entry["content"] = [  # type: ignore
             {
@@ -28,10 +38,6 @@ def _set_cache_control(entry: dict) -> None:
         ]
     else:
         entry["content"][0]["cache_control"] = {"type": "ephemeral"}
-    if entry["role"] == "tool":
-        # Workaround for weird bug
-        entry["content"][0].pop("cache_control", None)
-        entry["cache_control"] = {"type": "ephemeral"}
 
 
 def set_cache_control(

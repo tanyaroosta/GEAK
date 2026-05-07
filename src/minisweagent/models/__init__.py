@@ -56,9 +56,9 @@ def get_model(input_model_name: str | None = None, config: dict | None = None) -
         config.setdefault("model_kwargs", {})["api_key"] = from_env
 
     if any(s in resolved_model_name.lower() for s in ["anthropic", "sonnet", "opus", "claude"]):
-        if "set_cache_control" not in config:
+        if config.get("set_cache_control") is None:
             config["set_cache_control"] = "default_end"
-        if "tool_cache_control" not in config:
+        if config.get("tool_cache_control") is None:
             config["tool_cache_control"] = True
 
     return model_class(**config)
@@ -84,6 +84,7 @@ _MODEL_CLASS_MAPPING = {
     "litellm": "minisweagent.models.litellm_model.LitellmModel",
     "deterministic": "minisweagent.models.test_models.DeterministicModel",
     "amd_llm": "minisweagent.models.amd_llm.AmdLlmModel",
+    "amd_openai": "minisweagent.models.amd_openai.AmdOpenAIModel",
 }
 
 

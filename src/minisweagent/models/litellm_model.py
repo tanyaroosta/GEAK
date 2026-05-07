@@ -15,10 +15,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-import httpx
 import litellm
-import openai
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from tenacity import (
     before_sleep_log,
     retry,
@@ -28,8 +25,9 @@ from tenacity import (
 )
 
 from minisweagent.models import GLOBAL_MODEL_STATS
-from minisweagent.models.amd_base import AmdLlmModelConfig
+from minisweagent.models.amd_base import AmdLlmModelConfig, filter_tools_for_amd_config
 from minisweagent.models.utils.cache_control import set_cache_control
+from minisweagent.tools.tools_runtime import get_tools_list
 
 # ---------------------------------------------------------------------------
 # Logging — ``getLogger(...).setLevel()`` returns None; keep a real Logger.
@@ -54,7 +52,6 @@ LITELLM_COMPLETION_PARAM_KEYS: frozenset[str] = frozenset(
         "tools",
         "api_key",
         "api_base",
-        "ssl_verify",
         "extra_headers",
         "drop_params",
         # OpenAI / gateway “reasoning effort” style configs used in GEAK YAML.
@@ -62,107 +59,8 @@ LITELLM_COMPLETION_PARAM_KEYS: frozenset[str] = frozenset(
         "reasoning",
         # Anthropic extended thinking (e.g. {"type": "enabled", "budget_tokens": 10000}).
         "thinking",
-        # OpenAI chat-completions (AMD OpenAI-compatible gateway path).
-        "tool_choice",
-        "n",
-        "stop",
-        "seed",
-        "frequency_penalty",
-        "presence_penalty",
-        "response_format",
-        "max_completion_tokens",
-        "text",
     }
 )
-
-
-def convert_tools_to_openai_chat(
-    tools: list[dict[str, Any]],
-    *,
-    tool_cache_control: bool = False,
-) -> list[dict[str, Any]]:
-    """Normalize tool definitions to OpenAI chat-completions ``tools`` format.
-
-    When *tool_cache_control* is True, the last tool receives the same
-    Anthropic-style ``cache_control: {type: ephemeral}`` marker as
-    :func:`convert_openai_tools_to_litellm` / :func:`amd_claude.convert_openai_tools_to_claude`,
-    for AMD OpenAI-compatible gateways (e.g. Primus llm-proxy) that forward it downstream.
-    """
-    converted: list[dict[str, Any]] = []
-    for tool in tools:
-        function = tool.get("function", tool)
-        name = function.get("name")
-        if not name:
-            continue
-        converted.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": function.get("description", ""),
-                    "parameters": function.get(
-                        "parameters",
-                        {
-                            "type": "object",
-                            "properties": {},
-                            "required": [],
-                        },
-                    ),
-                },
-            }
-        )
-    if tool_cache_control and converted:
-        converted[-1]["cache_control"] = CACHE_CONTROL_EPHEMERAL
-    return converted
-
-
-def format_messages_openai_chat(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Convert standard agent messages to OpenAI chat-completions message shape."""
-    formatted: list[dict[str, Any]] = []
-    for msg in messages:
-        role = msg.get("role", "user")
-        content = msg.get("content", "")
-
-        if role == "tool":
-            tool_msg: dict[str, Any] = {
-                "role": "tool",
-                "content": content,
-                "tool_call_id": msg.get("tool_call_id", ""),
-            }
-            if msg.get("name"):
-                tool_msg["name"] = msg["name"]
-            formatted.append(tool_msg)
-        elif role == "assistant" and msg.get("tool_calls"):
-            raw_tool_calls = msg["tool_calls"]
-            tool_calls = raw_tool_calls if isinstance(raw_tool_calls, list) else [raw_tool_calls]
-            formatted_tool_calls: list[dict[str, Any]] = []
-            for tool_info in tool_calls:
-                function = dict(tool_info.get("function", {}))
-                args = function.get("arguments")
-                if isinstance(args, dict):
-                    function["arguments"] = json.dumps(args)
-                elif args is None:
-                    function["arguments"] = "{}"
-                elif not isinstance(args, str):
-                    function["arguments"] = str(args)
-                formatted_tool_calls.append(
-                    {
-                        "id": tool_info.get("id", ""),
-                        "type": "function",
-                        "function": function,
-                    }
-                )
-            formatted.append(
-                {
-                    "role": "assistant",
-                    "content": content or None,
-                    "tool_calls": formatted_tool_calls,
-                }
-            )
-        else:
-            formatted.append({"role": role, "content": content})
-
-    return formatted
 
 
 def convert_openai_tools_to_litellm(
@@ -309,42 +207,13 @@ def _register_litellm_registry(path: Path | str | None) -> None:
         litellm.utils.register_model(json.loads(p.read_text(encoding="utf-8")))
 
 
-def _gateway_url_text_for_amd_detection(config: LitellmModelConfig) -> str:
-    """Join configured base URLs for substring checks (AMD Primus / OpenAI gateway)."""
-    mk = config.model_kwargs or {}
-    parts = [config.base_url, mk.get("api_base"), mk.get("base_url")]
-    return " ".join(str(p) for p in parts if p).lower()
-
-
-def use_amd_openai_compatible_litellm_route(config: LitellmModelConfig) -> bool:
-    """True when LiteLLM should use the same OpenAI chat-completions path as :class:`amd_openai.AmdOpenAIModel`.
-
-    Bare model IDs against ``llm-proxy`` / ``.../openai/...`` gateways are rewritten to
-    ``openai/<model>`` so LiteLLM does not route ``claude-*`` to Anthropic ``/v1/messages``.
-    """
-    url = _gateway_url_text_for_amd_detection(config)
-    if not url:
-        return False
-    if "llm-proxy" not in url and "/openai/" not in url:
-        return False
-    mn = config.model_name
-    if mn.startswith("anthropic/"):
-        return False
-    if mn.startswith("openai/"):
-        return True
-    if "/" not in mn:
-        return True
-    return False
-
-
-def litellm_model_name_for_completion(config: LitellmModelConfig) -> str:
-    """``litellm.completion`` model id, including ``openai/`` prefix for AMD OpenAI-compatible URLs."""
-    mn = config.model_name
-    if use_amd_openai_compatible_litellm_route(config):
-        if mn.startswith("openai/"):
-            return mn
-        return f"openai/{mn}"
-    return mn
+def _filter_default_tools(
+    tools: list[dict[str, Any]],
+    *,
+    profiling: bool,
+    bash_tool: bool,
+) -> list[dict[str, Any]]:
+    return filter_tools_for_amd_config(tools, profiling=profiling, bash_tool=bash_tool)
 
 
 @dataclass
@@ -361,7 +230,6 @@ class LitellmModelConfig(AmdLlmModelConfig):
     """If set, used only for ``litellm.cost_calculator.completion_cost`` (Portkey-style parity)."""
     tool_cache_control: bool = False
     """Attach ``cache_control`` to the last tool definition (Anthropic prompt caching)."""
-    ssl_verify: bool = False
 
 
 def _merge_completion_kwargs(
@@ -397,23 +265,25 @@ class LitellmModel:
         _normalize_api_base_from_kwargs(kwargs)
 
         self.config = LitellmModelConfig(**kwargs)
-        # Populated by :meth:`set_tools`; :class:`~minisweagent.agents.default.DefaultAgent`
-        # passes ``toolruntime.get_tools_list()`` after constructing :class:`~minisweagent.tools.tools_runtime.ToolRuntime`.
-        self.tools: list[dict[str, Any]] = []
+        self.tools = get_tools_list(use_strategy_manager=self.config.use_strategy_manager)
+        self.tools = _filter_default_tools(
+            self.tools,
+            profiling=self.config.profiling,
+            bash_tool=self.config.bash_tool,
+        )
         _register_litellm_registry(self.config.litellm_model_registry)
 
     def set_tools(self, tools: list[dict[str, Any]]) -> None:
-        """Replace the active OpenAI-style tool definitions (no model-side filtering).
-
-        Use the same list as :meth:`ToolRuntime.get_tools_list
-        <minisweagent.tools.tools_runtime.ToolRuntime.get_tools_list>` from the
-        agent's runtime so tool names match :meth:`ToolRuntime.dispatch`.
-        """
-        self.tools = list(tools)
+        """Replace the active tool schema (used by strategy / heterogeneous agents)."""
+        self.tools = _filter_default_tools(
+            tools,
+            profiling=self.config.profiling,
+            bash_tool=self.config.bash_tool,
+        )
 
     @retry(
         stop=stop_after_attempt(int(os.getenv("MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT", "10"))),
-        wait=wait_exponential(multiplier=4, min=4, max=60),
+        wait=wait_exponential(multiplier=1, min=4, max=60),
         before_sleep=before_sleep_log(logger, logging.WARNING),
         retry=retry_if_not_exception_type(
             (
@@ -429,41 +299,15 @@ class LitellmModel:
     )
     def _query(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
         filtered = _merge_completion_kwargs(self.config, kwargs)
-        if use_amd_openai_compatible_litellm_route(self.config):
-            filtered["tools"] = convert_tools_to_openai_chat(
-                self.tools,
-                tool_cache_control=self.config.tool_cache_control,
-            )
-            filtered.setdefault("tool_choice", "auto")
-        else:
-            filtered["tools"] = convert_openai_tools_to_litellm(
-                self.tools,
-                tool_cache_control=self.config.tool_cache_control,
-            )
-        # TLS: Anthropic sync path ignores ``ssl_verify`` → use LiteLLM ``HTTPHandler``.
-        # AMD OpenAI-compatible route must use ``openai.OpenAI(http_client=httpx.Client(verify=...))``
-        # (same as :class:`amd_openai.AmdOpenAIModel`); a bare ``HTTPHandler`` breaks OpenAI handler.
-        completion_extras: dict[str, Any] = {}
-        if kwargs.get("client") is None and filtered.get("ssl_verify") is False:
-            if use_amd_openai_compatible_litellm_route(self.config):
-                api_key = filtered.get("api_key") or self.config.api_key or ""
-                api_base = filtered.get("api_base") or self.config.base_url
-                completion_extras["client"] = openai.OpenAI(
-                    api_key=api_key,
-                    base_url=api_base,
-                    http_client=httpx.Client(verify=False),
-                )
-            else:
-                completion_extras["client"] = HTTPHandler(
-                    timeout=httpx.Timeout(timeout=600.0, connect=5.0),
-                    ssl_verify=False,
-                )
+        filtered["tools"] = convert_openai_tools_to_litellm(
+            self.tools,
+            tool_cache_control=self.config.tool_cache_control,
+        )
         try:
             return litellm.completion(
-                model=litellm_model_name_for_completion(self.config),
+                model=self.config.model_name,
                 messages=messages,
                 **filtered,
-                **completion_extras,
             )
         except litellm.exceptions.AuthenticationError as e:
             hint = " You can permanently set your API key with `config set KEY VALUE`."
@@ -476,8 +320,6 @@ class LitellmModel:
 
     def query(self, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
         messages = normalize_messages_for_litellm_api(messages)
-        if use_amd_openai_compatible_litellm_route(self.config):
-            messages = format_messages_openai_chat(messages)
         if self.config.set_cache_control:
             messages = set_cache_control(messages, mode=self.config.set_cache_control)
 

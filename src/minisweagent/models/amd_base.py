@@ -22,7 +22,7 @@ class AmdLlmModelConfig:
     api_version: str = "2023-10-16"
     cost_per_1k_input_tokens: float = 0.01
     cost_per_1k_output_tokens: float = 0.01
-    set_cache_control: Literal["default_end"] | None = "default_end"
+    set_cache_control: Literal["default_end"] | None = None
     tool_cache_control: bool = False
     reasoning: dict[str, Any] = field(default_factory=dict)
 

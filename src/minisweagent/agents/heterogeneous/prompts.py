@@ -296,12 +296,16 @@ Generate optimization tasks for the kernel at {{ kernel_path }}.
 {% endif %}{% if baseline_metrics_path %}- **Baseline metrics**: {{ baseline_metrics_path }}
 {% endif %}{% if commandment_path %}- **COMMANDMENT.md** (evaluation contract): {{ commandment_path }}
 {% endif %}{% if knowledge_base_path %}- **Knowledge base** (optimization strategies): {{ knowledge_base_path }}
-{% endif %}{% if deep_search_path %}- **Deep search findings** (convergent, evidence-backed; primary source for task selection): {{ deep_search_path }}
-  Read its "Task-Generator Guidance" first. Treat `prefer_first` items as
-  implementation bets with target/edit/validation details, use `reject` as a
-  hard negative list unless the current profile contradicts it, and convert
-  `open_questions` into measurement tasks only when they block a high-upside edit.
-{% endif %}{% if experimental_directions_path %}- **Experimental directions** (orthogonal probes; reserve a small number of tasks for these to maintain exploration pressure): {{ experimental_directions_path }}
+{% endif %}{% if deep_search_path %}- **Deep search findings** (portfolio of N candidate optimization directions, ranked; primary source for task selection): {{ deep_search_path }}
+  Read its "Optimization Directions" section. Each direction (D1, D2, ...) is
+  a complete, independent idea with mechanism / evidence / target /
+  edit_kind / kill_criterion. Use your judgment to dispatch sub-agent tasks
+  across the top directions; aim for diversity (different mechanisms /
+  target files) rather than piling all sub-agents on the #1-ranked one.
+  Treat the "Rejected Directions" list as a hard negative unless the
+  current profile contradicts it, and convert "Open Measurements" into
+  measurement tasks only when they block a high-upside edit.
+{% endif %}{% if experimental_directions_path %}- **Experimental directions** (legacy file, may not exist post-2026-04 redesign; if present, treat as supplementary candidate directions): {{ experimental_directions_path }}
 {% endif %}{% if previous_results_path %}- **Prior round results** (what actually happened): {{ previous_results_path }}
 {% endif %}{% if previous_tasks_path %}- **Prior tasks planned** (avoid repeating): {{ previous_tasks_path }}
 {% endif %}{% if round_evaluations_path %}- **Round evaluations** (orchestrator-verified results): {{ round_evaluations_path }}

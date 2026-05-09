@@ -7,10 +7,10 @@ from minisweagent.dra.schemas import (
     Answer,
     BlindSpot,
     DeepSearchArtifact,
+    Direction,
     EvidenceCite,
     Facts,
     Question,
-    TaskgenGuidance,
 )
 
 
@@ -65,7 +65,10 @@ def test_blindspot_carries_round():
     assert b.to_dict()["round"] == 2
 
 
-def test_deep_search_artifact_serializes_with_evidence_cites():
+def test_deep_search_artifact_serializes_with_portfolio():
+    """The new artifact is a portfolio of Direction objects, not a single
+    Bottom Line. This test exercises the round-trip through the new schema.
+    """
     artifact = DeepSearchArtifact(
         inputs={"kernel_path": "/k.py"},
         facts=Facts(bottleneck_type="compute"),
@@ -82,10 +85,54 @@ def test_deep_search_artifact_serializes_with_evidence_cites():
             )
         ],
         blindspots=[BlindSpot(description="bs", round=1)],
-        ranked_hypotheses=["H1"],
-        taskgen_guidance=TaskgenGuidance(prefer_first=["do x"]),
+        intro="Latency-bound MoE+MXFP4 kernel; 8 candidate directions follow.",
+        directions=[
+            Direction(
+                direction_id="D1",
+                title="Fuse upstream sort into single Triton kernel",
+                bottleneck_addressed="68% of runtime in rocPRIM sort kernels",
+                mechanism="Counting sort in LDS replaces 5 GPU launches with 1",
+                evidence="kernel.py: sorted_ids.shape[0] <= 1024; AMD CDNA4 ISA Reference",
+                target="kernel.py wrapper",
+                edit_kind="add a tl.sort kernel before the existing fused kernel",
+                expected_upside="~3x on dominant configs",
+                implementation_cost="small (~1 day)",
+                confidence="high",
+                kill_criterion="if rocprof shows sort kernel outside timed region",
+                rank_score=8.5,
+                rationale_for_rank="highest mechanism-locked upside",
+            ),
+            Direction(
+                direction_id="D2",
+                title="Reorder grid for L2 reuse on scale gather",
+                bottleneck_addressed="8.9% L2 hit rate on data that fits in L2",
+                mechanism="Group consecutive blocks to share scale cache lines",
+                target="_fused_dynamic_mxfp4_quant_moe_sort_kernel",
+                edit_kind="change the program-id to block-coordinate mapping",
+                expected_upside="~1.3x on configs where Triton kernel dominates",
+                implementation_cost="small",
+                confidence="medium",
+                kill_criterion="if L2 hit rate stays under 30% after reorder",
+                rank_score=4.2,
+                rationale_for_rank="lower upside but cheap and orthogonal to D1",
+            ),
+        ],
+        open_measurements=[
+            "rocprof to confirm whether sort kernels are in the timed region",
+        ],
+        rejected_directions=[
+            "HIP graphs: rocPRIM dynamic dispatch breaks stream capture",
+        ],
     )
     s = artifact.to_json()
     parsed = json.loads(s)
     assert parsed["answers"][0]["evidence"][0]["source_type"] == "kb"
     assert parsed["blindspots"][0]["round"] == 1
+    # Portfolio fields round-trip cleanly
+    assert parsed["intro"].startswith("Latency-bound")
+    assert len(parsed["directions"]) == 2
+    assert parsed["directions"][0]["direction_id"] == "D1"
+    assert parsed["directions"][0]["confidence"] == "high"
+    assert parsed["directions"][0]["rank_score"] == 8.5
+    assert parsed["open_measurements"][0].startswith("rocprof")
+    assert "HIP graphs" in parsed["rejected_directions"][0]

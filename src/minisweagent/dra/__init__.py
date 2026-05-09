@@ -2,11 +2,15 @@
 
 DRA produces Markdown artifacts that the task generator consumes:
 
-  - deep_search.md                  -- convergent, source-pack-grounded research
-  - experimental_directions.md      -- orthogonal probes that challenge
-                                       the dominant thesis
+  - deep_search.md                   -- portfolio of N (8-12) ranked
+                                        candidate optimization directions,
+                                        each a complete idea (mechanism,
+                                        evidence, target, edit hint, upside,
+                                        cost, confidence, kill criterion).
+                                        NOT a single Bottom Line bet.
   - deep_search_search_records.jsonl -- query/result trace for debugging
   - deep_search_synth_records.jsonl  -- per-answer + telemetry trace
+  - deep_search_read_records.jsonl   -- per-page-read trace (full content)
 
 Public API:
 

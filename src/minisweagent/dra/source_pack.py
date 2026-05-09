@@ -39,6 +39,33 @@ _MAX_FILE_CHARS = 40_000
 _MAX_TOTAL_CHARS = 240_000
 _MAX_IMPORT_FILES = 20
 
+# Files we DELIBERATELY exclude from the source pack to keep DRA from
+# overfitting to the benchmark contract.
+#
+# The test harness and the task contract describe how this kernel will be
+# *measured* (which shapes are timed, what tolerance the correctness check
+# uses, how baseline comparison is done). DRA's job is to optimize the
+# kernel for what it conceptually computes -- not to discover harness-side
+# tricks ("we only ever call --benchmark with these 24 shapes, so let's
+# specialize the kernel for those exact dims and noop everything else").
+# The deterministic baseline metrics (us, top kernels by %, L2 hit, HBM
+# util) ARE included via _render_performance_context -- those tell DRA
+# what to optimize for without revealing the test grid.
+_FORBIDDEN_PATTERNS = (
+    "test_kernel_harness",   # the benchmark/correctness driver
+    "test_kernel_harness.py",
+    "config.yaml",            # the per-task contract (grid + tolerance)
+    "config.yml",
+    "task_contract.yaml",
+    "task_contract.yml",
+)
+
+
+def _is_forbidden(path: Path) -> bool:
+    """True if a path matches a benchmark-overfit-risk pattern."""
+    name = path.name.lower()
+    return any(pat in name for pat in _FORBIDDEN_PATTERNS)
+
 
 def build_source_pack(
     kernel_path: Path,
@@ -60,6 +87,12 @@ def build_source_pack(
     _add(files, "Kernel entrypoint", kernel_path)
 
     for p in _resolve_local_imports(kernel_path, repo_root):
+        # _resolve_local_imports already filters to .py files via AST.
+        # If a kernel happens to import its own harness or config (rare,
+        # but possible), drop it here -- the source pack should never
+        # reveal the benchmark contract. See _FORBIDDEN_PATTERNS.
+        if _is_forbidden(p):
+            continue
         _add(files, "Local Python dependency", p)
 
     for rel in (
@@ -74,7 +107,7 @@ def build_source_pack(
     src_dir = repo_root / "src"
     if src_dir.exists():
         for p in sorted(src_dir.rglob("*")):
-            if p.is_file() and p.suffix.lower() in _TEXT_EXTS:
+            if p.is_file() and p.suffix.lower() in _TEXT_EXTS and not _is_forbidden(p):
                 _add(files, "Native/source file", p)
 
     lines = [

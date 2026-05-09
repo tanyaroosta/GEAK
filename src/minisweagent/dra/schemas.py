@@ -1,18 +1,22 @@
 """Data schemas for DRA (Deep Research Artifact) generation.
 
-Two internal artifact families feed Markdown rendering:
-  - DeepSearchArtifact: convergent, source-pack-grounded research output
-  - ExperimentalDirectionsArtifact: orthogonal, exploratory probes
+The single output artifact is `DeepSearchArtifact`, a portfolio of
+`Direction` objects rendered to deep_search.md. Each Direction is a
+complete candidate optimization idea (mechanism, evidence, target,
+edit hint, upside, cost, confidence, kill criterion). The artifact is
+NOT a single convergent thesis -- the engineering team picks which
+directions to pursue.
 
-Intermediate types (Question, Answer, BlindSpot) are passed between stages
-of the runner and are not persisted as standalone artifacts. The task generator
-consumes Markdown; JSONL traces are kept only for audit/debugging.
+Intermediate types (Question, Answer, BlindSpot) are passed between
+stages of the runner and are not persisted as standalone artifacts.
+The task generator consumes Markdown; JSONL traces are kept only for
+audit/debugging.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Literal
 
@@ -57,18 +61,14 @@ class Facts:
 
 @dataclass
 class Question:
-    """A candidate research question (Stage 1) with optional ranking (Stage 2).
+    """A candidate research question (Stage 1) with ranking (Stage 2).
 
-    ``needs_web`` is the routing signal between two synthesis paths:
-      - ``True``  -> Stage 3+4 runs full open-search + read + synth. Used for
-                    questions that genuinely require external knowledge (papers,
-                    other implementations, hardware specs).
-      - ``False`` -> Stage 3+4 skips the web entirely and runs a fast local-only
-                    synthesis using just the source pack + facts. Used for
-                    introspection questions whose answers are already in the
-                    repository (e.g. "what data layout does the wrapper use?").
-
-    Defaults to ``True`` for back-compat with old payloads.
+    Every question goes through the same web-grounded research pipeline in
+    Stage 3+4: SERP search -> triage -> page reads -> synthesis with the
+    source pack as grounding context. The older ``needs_web`` routing was
+    retired in 2026-04 because it fragmented answers without saving budget
+    in practice -- the synthesizer was already reading the source pack on
+    every call, so a separate "local-only" branch was duplicating work.
     """
 
     question: str
@@ -77,8 +77,8 @@ class Question:
     decision_impact: int = 0  # 0-10
     actionability: int = 0  # 0-10
     kernel_relevance: int = 0  # 0-10
+    novelty: int = 0  # 0-10 -- reward questions requiring recent literature
     rank_score: float = 0.0  # composite ranking score (computed in Stage 2)
-    needs_web: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -157,18 +157,50 @@ class BlindSpot:
 
 
 # ---------------------------------------------------------------------------
-# Stage 7 final artifacts
+# Stage 7 final artifact
+#
+# The artifact is a PORTFOLIO of N candidate optimization directions ranked
+# by composite score (upside x confidence / cost). It is NOT a single
+# convergent thesis. A good kernel scientist hands the engineering team
+# many promising ideas; the engineering team (in our case GEAK's task
+# generator + sub-agents) picks which ones to try.
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class TaskgenGuidance:
-    """The structured guidance that the task generator consumes."""
+# Confidence the model assigns to a direction. "high" means mechanism-locked
+# from local code + cited literature; "medium" means the mechanism is sound
+# but a measurement is needed; "low" means it's a speculative bet on a
+# hypothesis the model couldn't fully verify but still wants to surface.
+DirectionConfidence = Literal["high", "medium", "low"]
 
-    prefer_first: list[str] = field(default_factory=list)
-    deprioritize: list[str] = field(default_factory=list)
-    reject: list[str] = field(default_factory=list)
-    open_questions: list[str] = field(default_factory=list)
+
+@dataclass
+class Direction:
+    """One candidate optimization direction in the deep_search.md portfolio.
+
+    Each direction is a complete idea: the bottleneck it addresses, the
+    mechanism, the supporting evidence (cited inline), the file/function
+    target, the kind of edit, expected upside, cost, confidence, and the
+    one thing that would falsify it. Crucially, no embedded code blocks --
+    the artifact is ideas and direction, not implementation.
+    """
+
+    direction_id: str  # short stable id like "D1", "D2"
+    title: str  # one-line headline (under ~12 words)
+
+    bottleneck_addressed: str = ""  # which profile fact this attacks
+    mechanism: str = ""  # how it wins, in NL (under ~80 words)
+    evidence: str = ""  # cited inline (paper / doc / local code), NL
+    target: str = ""  # file/function the patch would touch
+    edit_kind: str = ""  # NL hint at the kind of edit, NOT code
+
+    expected_upside: str = ""  # qualitative or quantitative
+    implementation_cost: str = ""  # e.g. "small (~1 day)" / "medium" / "large"
+    confidence: DirectionConfidence = "medium"
+
+    kill_criterion: str = ""  # the single measurement / fact that falsifies
+    rank_score: float = 0.0  # composite ranking score
+    rationale_for_rank: str = ""  # one sentence on why this is at this rank
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -176,7 +208,15 @@ class TaskgenGuidance:
 
 @dataclass
 class DeepSearchArtifact:
-    """Final convergent research artifact rendered to deep_search.md."""
+    """Final research artifact rendered to deep_search.md.
+
+    The portfolio of `directions` IS the artifact. The convergent-thesis /
+    Bottom Line / prefer-first / orthogonal-alternatives split is gone --
+    that was a forced single-bet framing the user explicitly pushed back on.
+    The intro section is a short prose summary of what was researched and
+    what kind of bottleneck this kernel has; everything actionable lives
+    in the directions list.
+    """
 
     timestamp: str = field(default_factory=_now_iso)
     inputs: dict[str, Any] = field(default_factory=dict)
@@ -184,8 +224,11 @@ class DeepSearchArtifact:
     questions: list[Question] = field(default_factory=list)
     answers: list[Answer] = field(default_factory=list)
     blindspots: list[BlindSpot] = field(default_factory=list)
-    ranked_hypotheses: list[str] = field(default_factory=list)
-    taskgen_guidance: TaskgenGuidance = field(default_factory=TaskgenGuidance)
+
+    intro: str = ""  # short prose summary; NOT a Bottom Line / single bet
+    directions: list[Direction] = field(default_factory=list)
+    open_measurements: list[str] = field(default_factory=list)  # what to measure to refine ranks
+    rejected_directions: list[str] = field(default_factory=list)  # ideas explicitly ruled out
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -195,51 +238,10 @@ class DeepSearchArtifact:
             "questions": [q.to_dict() for q in self.questions],
             "answers": [a.to_dict() for a in self.answers],
             "blindspots": [b.to_dict() for b in self.blindspots],
-            "ranked_hypotheses": self.ranked_hypotheses,
-            "taskgen_guidance": self.taskgen_guidance.to_dict(),
-        }
-
-    def to_json(self, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), ensure_ascii=False, indent=indent, default=str)
-
-
-@dataclass
-class ExperimentalDirection:
-    """One orthogonal probe rendered into experimental_directions.md."""
-
-    direction_id: str
-    thesis: str
-    why_orthogonal: str = ""
-    assumption_challenged: str = ""
-    strategy_family: str = ""
-    target_files_or_functions: list[str] = field(default_factory=list)
-    expected_upside: str = ""
-    implementation_cost: str = ""
-    kill_criteria: str = ""
-    notes_for_taskgen: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> ExperimentalDirection:
-        known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in d.items() if k in known})
-
-
-@dataclass
-class ExperimentalDirectionsArtifact:
-    """Final orthogonal artifact rendered to experimental_directions.md."""
-
-    timestamp: str = field(default_factory=_now_iso)
-    inputs: dict[str, Any] = field(default_factory=dict)
-    directions: list[ExperimentalDirection] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "timestamp": self.timestamp,
-            "inputs": self.inputs,
+            "intro": self.intro,
             "directions": [d.to_dict() for d in self.directions],
+            "open_measurements": self.open_measurements,
+            "rejected_directions": self.rejected_directions,
         }
 
     def to_json(self, indent: int = 2) -> str:

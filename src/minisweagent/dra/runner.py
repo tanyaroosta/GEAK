@@ -45,12 +45,11 @@ from minisweagent.dra.schemas import (
     Answer,
     BlindSpot,
     DeepSearchArtifact,
+    Direction,
+    DirectionConfidence,
     EvidenceCite,
-    ExperimentalDirection,
-    ExperimentalDirectionsArtifact,
     Facts,
     Question,
-    TaskgenGuidance,
 )
 from minisweagent.dra.web_search import WebSearchSource
 
@@ -245,12 +244,8 @@ async def _run_dra_async(
         for sr in fp_search_results:
             stats.merge_search_result(sr)
         for q, sr in zip(questions, fp_search_results):
-            # Tag stage with the routing mode so the trace is honest about
-            # which questions actually issued web queries vs which were
-            # answered from the source pack alone.
-            stage_tag = "first_pass_local" if not q.needs_web else "first_pass"
-            search_records.append(_search_record(q.question, stage_tag, sr))
-            read_records.extend(_read_records_from_search_result(q.question, stage_tag, sr))
+            search_records.append(_search_record(q.question, "first_pass", sr))
+            read_records.extend(_read_records_from_search_result(q.question, "first_pass", sr))
 
         # ---- Stage 5+6: multi-round blindspot loop ----
         all_answers: list[Answer] = list(first_pass_answers)
@@ -274,6 +269,7 @@ async def _run_dra_async(
                 round_idx,
                 cfg.max_blindspot_rounds,
                 budget,
+                source_pack_text,
                 inputs.output_dir,
             )
             new_blindspots = _dedup_blindspots(new_blindspots, all_blindspots)
@@ -316,7 +312,7 @@ async def _run_dra_async(
         stats.answers_total = len(all_answers)
         stats.aborted_on_budget = budget.aborted
 
-        logger.info("[DRA] Stage 7: final synthesis")
+        logger.info("[DRA] Stage 7: portfolio synthesis")
         artifact = await asyncio.to_thread(
             _stage7_final_synthesis,
             model=model,
@@ -336,18 +332,6 @@ async def _run_dra_async(
         logger.info("[DRA] Wrote %s", written["deep_search_md"])
         logger.info("[DRA] Wrote query/result trace %s", search_path)
         logger.info("[DRA] Wrote read trace %s", read_path)
-
-        if cfg.run_experimental and not budget.aborted:
-            logger.info("[DRA] Running experimental_directions pass")
-            ed_artifact = await asyncio.to_thread(
-                _experimental_pass, model, inputs, facts, artifact, budget
-            )
-            ed_written = _write_experimental(ed_artifact, inputs.output_dir)
-            written.update(ed_written)
-            logger.info(
-                "[DRA] Wrote %s",
-                ed_written["experimental_md"],
-            )
 
         logger.info(
             "[DRA] Run complete. questions=%d blindspot_rounds=%d answers=%d "
@@ -419,22 +403,16 @@ def _stage12_generate_and_rank_questions(
     for q in raw:
         if not isinstance(q, dict) or "question" not in q:
             continue
-        # Default needs_web=True preserves the old "always research" behavior
-        # for any question the model emits without the new routing flag.
-        needs_web_raw = q.get("needs_web", True)
-        needs_web = bool(needs_web_raw) if not isinstance(needs_web_raw, str) else (
-            needs_web_raw.strip().lower() in ("1", "true", "yes", "y")
-        )
         questions.append(
             Question(
                 question=str(q.get("question", "")).strip(),
-                search_queries=_str_list(q.get("search_queries"))[:4],
+                search_queries=_str_list(q.get("search_queries"))[:5],
                 rationale=str(q.get("rationale", "")).strip(),
                 decision_impact=int(q.get("decision_impact", 0) or 0),
                 actionability=int(q.get("actionability", 0) or 0),
                 kernel_relevance=int(q.get("kernel_relevance", 0) or 0),
+                novelty=int(q.get("novelty", 0) or 0),
                 rank_score=float(q.get("rank_score", 0.0) or 0.0),
-                needs_web=needs_web,
             )
         )
     questions = [q for q in questions if q.question]
@@ -471,31 +449,13 @@ async def _stage34_first_evidence_pass(
             if budget.aborted:
                 return _placeholder_answer(q.question, "first_pass"), SearchResult(hits=[], tried_queries=[])
 
-            # LOCAL-ONLY fast path: question routing said the answer is in the
-            # source pack. Skip the entire web pipeline (search + triage +
-            # read + refine), pass empty hits to the synthesizer. The
-            # synthesizer prompt detects empty hits and switches to its
-            # short, source-pack-only answer mode -- the goal is HIGHER
-            # signal per question (clean facts to anchor the external
-            # questions), not lower call cost.
-            if not q.needs_web:
-                ans = await asyncio.to_thread(
-                    _synthesize_one,
-                    model=model,
-                    facts=facts,
-                    question=q.question,
-                    hits=[],
-                    prior_run_ctx=prior_run_ctx,
-                    source_stage="first_pass_local",
-                    refinement_history=[],
-                    cfg=cfg,
-                    budget=budget,
-                    source_pack_text=source_pack_text,
-                    affected_hint=None,
-                    dump_dir=dump_dir,
-                )
-                return ans, SearchResult(hits=[], tried_queries=[])
-
+            # Every question now goes through the same web-grounded
+            # research pipeline. The synthesizer ALWAYS gets the source
+            # pack as grounding context (see _synthesize_one); the web
+            # results expand its technical imagination on top of the
+            # local facts. The older needs_web routing was retired in
+            # 2026-04 because the local-only branch duplicated the work
+            # the synthesizer was already doing from the source pack.
             sr = await iterative_search(
                 question=q.question,
                 initial_queries=q.search_queries,
@@ -550,6 +510,7 @@ def _stage5_blindspot(
     round_idx: int,
     max_rounds: int,
     budget: CallBudget,
+    source_pack: str = "",
     dump_dir: Path | None = None,
 ) -> list[BlindSpot]:
     if budget.aborted:
@@ -561,6 +522,7 @@ def _stage5_blindspot(
         answers_json=_json([a.to_dict() for a in answers]),
         max_blindspots=max_blindspots,
         prior_blindspots_json=_json([b.to_dict() for b in prior_blindspots]),
+        source_pack=source_pack or "(source pack unavailable)",
     )
     payload = _llm_json(
         model,
@@ -785,8 +747,19 @@ def _render_hits_for_triage(hits: list[UnifiedHit], max_hits: int = 20) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Stage 7: Final synthesis + Markdown rendering
+# Stage 7: Portfolio synthesis + Markdown rendering
+#
+# ONE LLM call. Reads all answers + blindspots + facts and emits a JSON
+# portfolio of N candidate optimization directions. The OLD two-call flow
+# (FINAL_GUIDANCE_PROMPT + FINAL_EXEC_SUMMARY_PROMPT) and the experimental
+# pass were retired in 2026-04-30. The user's request: "a good scientist
+# can have a lot of ideas and directions; don't bombard with one bet."
+# The artifact IS the portfolio of directions; GEAK uses its own judgment.
 # ---------------------------------------------------------------------------
+
+
+_PORTFOLIO_MIN = 8
+_PORTFOLIO_MAX = 12
 
 
 def _stage7_final_synthesis(
@@ -801,170 +774,304 @@ def _stage7_final_synthesis(
 ) -> DeepSearchArtifact:
     """Two-call Stage 7:
 
-      (1) FINAL_GUIDANCE_PROMPT  -> small JSON (ranked_hypotheses + taskgen_guidance).
-          Easy to parse because it explicitly forbids embedded Markdown blobs.
-      (2) FINAL_EXEC_SUMMARY_PROMPT -> free-form Markdown executive summary.
-          NEVER passed through a JSON parser.
+      Single PORTFOLIO_PROMPT call -> JSON object with `intro`,
+      `directions`, `open_measurements`, `rejected_directions`. Each
+      direction is a complete idea (mechanism, evidence, target,
+      edit_kind, upside, cost, confidence, kill_criterion).
 
-    If (1) still fails, deterministic fallback guidance is constructed from
-    each answer's status / taskgen_implications so the artifact is never empty.
+    If the call returns nothing parseable, the deterministic fallback
+    builds a portfolio directly from each Answer's status /
+    taskgen_implications so the artifact is never empty.
     """
     facts_json = _json(facts.to_dict())
     answers_json = _json([a.to_dict() for a in answers])
     blindspots_json = _json([b.to_dict() for b in blindspots])
 
-    guidance_prompt = prompts.FINAL_GUIDANCE_PROMPT.format(
+    portfolio_prompt = prompts.PORTFOLIO_PROMPT.format(
         facts_json=facts_json,
         answers_json=answers_json,
         blindspots_json=blindspots_json,
+        min_directions=_PORTFOLIO_MIN,
+        max_directions=_PORTFOLIO_MAX,
     )
-    guidance_payload = _llm_json(
+    payload = _llm_json(
         model,
-        guidance_prompt,
-        fallback={"ranked_hypotheses": [], "taskgen_guidance": {}},
+        portfolio_prompt,
+        fallback={
+            "intro": "",
+            "directions": [],
+            "open_measurements": [],
+            "rejected_directions": [],
+        },
         budget=budget,
-        stage_tag="stage7_guidance",
+        stage_tag="stage7_portfolio",
         dump_dir=inputs.output_dir,
     )
 
-    guidance_raw = guidance_payload.get("taskgen_guidance") or {}
-    ranked_hypotheses = _str_list(guidance_payload.get("ranked_hypotheses"))
-    guidance = TaskgenGuidance(
-        prefer_first=_str_list(guidance_raw.get("prefer_first")),
-        deprioritize=_str_list(guidance_raw.get("deprioritize")),
-        reject=_str_list(guidance_raw.get("reject")),
-        open_questions=_str_list(guidance_raw.get("open_questions")),
-    )
+    intro = str(payload.get("intro", "")).strip()
+    directions = _coerce_directions(payload.get("directions") or [])
+    open_measurements = _str_list(payload.get("open_measurements"))
+    rejected_directions = _str_list(payload.get("rejected_directions"))
 
-    if not (
-        guidance.prefer_first
-        or guidance.deprioritize
-        or guidance.reject
-        or guidance.open_questions
-        or ranked_hypotheses
-    ):
-        logger.warning("[DRA] Stage 7 guidance call returned empty; using deterministic fallback")
-        guidance, ranked_hypotheses = _deterministic_guidance_from_answers(answers, blindspots)
+    # Salvage path: if the standard parse yielded zero directions, the
+    # response was likely a well-formed JSON object whose `directions`
+    # array got TRUNCATED mid-object by the model's per-response token
+    # cap. Try to recover the well-formed prefix from the dumped raw
+    # response. This salvages a 6-9 direction portfolio from what would
+    # otherwise be a 0-direction fallback.
+    if not directions:
+        salvaged = _salvage_truncated_portfolio(inputs.output_dir, "stage7_portfolio")
+        if salvaged:
+            logger.info(
+                "[DRA] Salvaged %d well-formed directions from truncated "
+                "Stage 7 response (output cap was hit mid-object)",
+                len(salvaged),
+            )
+            directions = salvaged
+            # Try to also recover intro from the salvaged prefix.
+            intro_salvaged = _salvage_intro(inputs.output_dir, "stage7_portfolio")
+            if intro_salvaged and not intro:
+                intro = intro_salvaged
 
-    artifact = DeepSearchArtifact(
+    if not directions:
+        logger.warning(
+            "[DRA] Stage 7 portfolio call returned 0 directions; "
+            "using deterministic fallback from per-answer status"
+        )
+        intro_fb, directions, open_measurements, rejected_directions = (
+            _deterministic_portfolio_from_answers(answers, blindspots, facts)
+        )
+        if not intro:
+            intro = intro_fb
+
+    # Sort by rank_score desc; defensively re-id so positions match output order.
+    directions.sort(key=lambda d: d.rank_score, reverse=True)
+    for i, d in enumerate(directions, 1):
+        if not d.direction_id:
+            d.direction_id = f"D{i}"
+
+    return DeepSearchArtifact(
         inputs=inputs.to_dict_for_artifact(),
         facts=facts,
         questions=questions,
         answers=answers,
         blindspots=blindspots,
-        ranked_hypotheses=ranked_hypotheses,
-        taskgen_guidance=guidance,
+        intro=intro,
+        directions=directions,
+        open_measurements=open_measurements,
+        rejected_directions=rejected_directions,
     )
 
-    artifact_executive_md = _stage7_executive_summary(
-        model=model,
-        facts_json=facts_json,
-        guidance=guidance,
-        ranked_hypotheses=ranked_hypotheses,
-        answers_json=answers_json,
-        blindspots_json=blindspots_json,
-        artifact=artifact,
-        budget=budget,
-        dump_dir=inputs.output_dir,
-    )
-    artifact._executive_md = artifact_executive_md  # type: ignore[attr-defined]
-    return artifact
 
+def _coerce_directions(raw: list[Any]) -> list[Direction]:
+    """Best-effort coerce a list of dict-shaped LLM outputs into Direction.
 
-def _stage7_executive_summary(
-    *,
-    model: Any,
-    facts_json: str,
-    guidance: TaskgenGuidance,
-    ranked_hypotheses: list[str],
-    answers_json: str,
-    blindspots_json: str,
-    artifact: DeepSearchArtifact,
-    budget: CallBudget,
-    dump_dir: Path,
-) -> str:
-    """Free-form Markdown call. No JSON parsing. Falls back to deterministic
-    summary on any error or empty response.
+    Tolerates field-name variants the model sometimes emits (e.g.
+    `kill_criteria` vs `kill_criterion`, `cost` vs `implementation_cost`).
     """
-    if budget.aborted:
-        return _fallback_executive_summary(artifact)
-    budget.record("llm")
-    guidance_json = _json(
-        {
-            "ranked_hypotheses": ranked_hypotheses,
-            "taskgen_guidance": guidance.to_dict(),
-        }
-    )
-    prompt = prompts.FINAL_EXEC_SUMMARY_PROMPT.format(
-        facts_json=facts_json,
-        guidance_json=guidance_json,
-        answers_json=answers_json,
-        blindspots_json=blindspots_json,
-    )
-    try:
-        response = model.query(
-            [
-                {
-                    "role": "system",
-                    "content": "Output Markdown only. No JSON, no preamble, no closing remarks.",
-                },
-                {"role": "user", "content": prompt},
-            ]
-        )
-    except Exception as exc:
-        logger.warning("[DRA] Stage 7 executive summary call failed: %s", exc)
-        return _fallback_executive_summary(artifact)
-    content = (response or {}).get("content", "") if isinstance(response, dict) else ""
-    if not isinstance(content, str) or not content.strip():
-        logger.warning("[DRA] Stage 7 executive summary returned empty")
-        _dump_failed_response(dump_dir, "stage7_exec_summary", prompt, content or "")
-        return _fallback_executive_summary(artifact)
-    return content.strip()
-
-
-def _deterministic_guidance_from_answers(
-    answers: list[Answer], blindspots: list[BlindSpot]
-) -> tuple[TaskgenGuidance, list[str]]:
-    """Build TaskgenGuidance + ranked_hypotheses without any LLM call.
-
-    Used when the structured Stage 7 call fails so the artifact never ships
-    completely empty. The grouping is exactly the per-answer status the model
-    already committed to during Stage 4 / Stage 6; we just project it.
-    """
-    prefer: list[str] = []
-    deprio: list[str] = []
-    reject: list[str] = []
-    open_qs: list[str] = []
-    for a in answers:
-        impl = (a.taskgen_implications or "").strip()
-        line = impl if impl else (a.answer or "").strip()
-        if not line:
+    out: list[Direction] = []
+    for i, d in enumerate(raw, 1):
+        if not isinstance(d, dict):
             continue
-        line = _truncate_words(line, 60)
-        bucket = {
-            "prefer": prefer,
-            "deprioritize": deprio,
-            "reject": reject,
-            "open": open_qs,
-        }.get(a.status, open_qs)
-        bucket.append(line)
+        title = str(d.get("title", "")).strip()
+        if not title:
+            continue
+        confidence = str(d.get("confidence", "medium")).strip().lower()
+        if confidence not in ("high", "medium", "low"):
+            confidence = "medium"
+        try:
+            rank_score = float(d.get("rank_score", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            rank_score = 0.0
+        out.append(
+            Direction(
+                direction_id=str(d.get("direction_id") or f"D{i}").strip(),
+                title=title,
+                bottleneck_addressed=str(d.get("bottleneck_addressed", "")).strip(),
+                mechanism=str(d.get("mechanism", "")).strip(),
+                evidence=str(d.get("evidence", "")).strip(),
+                target=str(d.get("target", "")).strip(),
+                edit_kind=str(
+                    d.get("edit_kind") or d.get("edit_pattern") or ""
+                ).strip(),
+                expected_upside=str(d.get("expected_upside", "")).strip(),
+                implementation_cost=str(
+                    d.get("implementation_cost") or d.get("cost") or ""
+                ).strip(),
+                confidence=confidence,  # type: ignore[arg-type]
+                kill_criterion=str(
+                    d.get("kill_criterion") or d.get("kill_criteria") or ""
+                ).strip(),
+                rank_score=rank_score,
+                rationale_for_rank=str(d.get("rationale_for_rank", "")).strip(),
+            )
+        )
+    return out
+
+
+def _salvage_truncated_portfolio(
+    dump_dir: Path | None, stage_tag: str
+) -> list[Direction]:
+    """Recover well-formed Direction objects from a truncated Stage 7 response.
+
+    The model occasionally hits its per-response output cap mid-object on
+    big portfolio prompts. When that happens, the JSON parser fails and
+    everything ships empty. This walks the most recent failed-response
+    dump for `stage_tag`, brace-matches forward through the `directions`
+    array, and yields every Direction object that was emitted COMPLETE
+    before the truncation. The trailing partial object is dropped.
+
+    No-op (returns []) if dump_dir is None, the failures dir doesn't
+    exist, or no parseable prefix is found.
+    """
+    if dump_dir is None:
+        return []
+    failures_dir = Path(dump_dir) / "dra_llm_failures"
+    if not failures_dir.is_dir():
+        return []
+    candidates = sorted(failures_dir.glob(f"{stage_tag}_*.txt"))
+    if not candidates:
+        return []
+    latest = candidates[-1]
+    try:
+        text = latest.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    # The dump file format is "## stage\n... ## raw response\n<body>".
+    body_marker = "## raw response\n"
+    body_idx = text.find(body_marker)
+    body = text[body_idx + len(body_marker):] if body_idx != -1 else text
+    arr_idx = body.find('"directions"')
+    if arr_idx == -1:
+        return []
+    open_idx = body.find("[", arr_idx)
+    if open_idx == -1:
+        return []
+    # Walk the body brace-by-brace to extract complete top-level objects
+    # inside the directions array. Be string-aware so braces inside
+    # quoted strings don't confuse us.
+    out_objs: list[dict[str, Any]] = []
+    i = open_idx + 1
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch.isspace() or ch == ",":
+            i += 1
+            continue
+        if ch == "]":
+            break
+        if ch != "{":
+            i += 1
+            continue
+        # Find the matching close brace.
+        depth = 0
+        in_str = False
+        esc = False
+        end = -1
+        j = i
+        while j < n:
+            c = body[j]
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = not in_str
+            elif not in_str:
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = j
+                        break
+            j += 1
+        if end == -1:
+            # Truncated mid-object; stop.
+            break
+        obj_text = body[i:end + 1]
+        try:
+            out_objs.append(json.loads(obj_text))
+        except json.JSONDecodeError:
+            pass
+        i = end + 1
+    return _coerce_directions(out_objs)
+
+
+def _salvage_intro(dump_dir: Path | None, stage_tag: str) -> str:
+    """Recover the `intro` field from a truncated Stage 7 dump."""
+    if dump_dir is None:
+        return ""
+    failures_dir = Path(dump_dir) / "dra_llm_failures"
+    if not failures_dir.is_dir():
+        return ""
+    candidates = sorted(failures_dir.glob(f"{stage_tag}_*.txt"))
+    if not candidates:
+        return ""
+    try:
+        body = candidates[-1].read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    # Crude regex find for "intro": "..." (opening quote, content, closing
+    # quote not preceded by an escape). Tolerate escaped quotes inside.
+    m = re.search(r'"intro"\s*:\s*"((?:[^"\\]|\\.)*)"', body)
+    if not m:
+        return ""
+    return m.group(1).encode("utf-8").decode("unicode_escape", errors="replace").strip()
+
+
+def _deterministic_portfolio_from_answers(
+    answers: list[Answer], blindspots: list[BlindSpot], facts: Facts
+) -> tuple[str, list[Direction], list[str], list[str]]:
+    """Build a portfolio without any LLM call.
+
+    Used when the Stage 7 LLM call returns nothing parseable; preserves
+    the per-answer status the model already committed to during Stages
+    4/6 so the artifact never ships completely empty.
+    """
+    intro = (
+        f"Bottleneck: {facts.bottleneck_type or 'unknown'}. "
+        "Stage 7 LLM call did not return a parseable portfolio; this is "
+        "a deterministic projection of the per-answer status from earlier "
+        "stages. Each direction below is one prefer-status answer with its "
+        "implementation hint preserved verbatim."
+    )
+    directions: list[Direction] = []
+    rejected: list[str] = []
+    open_meas: list[str] = []
+    rank = float(len(answers))  # rough ordering preserves first-pass priority
+    for a in answers:
+        if a.status == "reject":
+            rejected.append(_truncate_words(a.answer or a.question, 30))
+            continue
+        if a.status == "open":
+            open_meas.append(_truncate_words(a.taskgen_implications or a.question, 25))
+            continue
+        if a.status not in ("prefer", "deprioritize"):
+            continue
+        title = _truncate_words(a.question, 12)
+        mechanism = _truncate_words(a.answer or "", 60)
+        edit_kind = _truncate_words(a.taskgen_implications or "", 40)
+        confidence: DirectionConfidence = (
+            "high" if a.status == "prefer" else "medium"
+        )
+        directions.append(
+            Direction(
+                direction_id=f"D{len(directions) + 1}",
+                title=title,
+                mechanism=mechanism,
+                target=", ".join(a.affected[:3]),
+                edit_kind=edit_kind,
+                confidence=confidence,
+                rank_score=rank,
+                rationale_for_rank="deterministic fallback from Stage 4 status",
+            )
+        )
+        rank -= 1.0
     for b in blindspots:
         if b.follow_up_question:
-            open_qs.append(_truncate_words(b.follow_up_question, 40))
-    ranked = [
-        _truncate_words(a.answer or a.question, 30)
-        for a in answers
-        if a.status == "prefer"
-    ][:8]
-    return (
-        TaskgenGuidance(
-            prefer_first=prefer[:8],
-            deprioritize=deprio[:8],
-            reject=reject[:8],
-            open_questions=open_qs[:10],
-        ),
-        ranked,
-    )
+            open_meas.append(_truncate_words(b.follow_up_question, 25))
+    return intro, directions[:_PORTFOLIO_MAX], open_meas[:10], rejected[:10]
 
 
 def _write_deep_search(artifact: DeepSearchArtifact, out_dir: Path) -> dict[str, Path]:
@@ -1095,42 +1202,117 @@ def _write_synthesis_record(
 
 
 def _render_deep_search_md(artifact: DeepSearchArtifact) -> str:
+    """Render the portfolio artifact as Markdown.
+
+    Layout:
+      # Deep Search
+      _Generated: <ts>_
+
+      ## Research Summary
+      <intro paragraph -- what was researched, what kind of bottleneck, ...>
+
+      ## Optimization Directions
+      ### D1: <title>
+      - **Bottleneck:** ...
+      - **Mechanism:** ...
+      - **Evidence:** ...
+      - **Target:** ...
+      - **Edit kind:** ...
+      - **Expected upside:** ...
+      - **Cost:** ... | **Confidence:** ...
+      - **Kill criterion:** ...
+      - **Why this rank:** ...
+
+      ## Open Measurements
+      ## Rejected Directions
+      ## Blindspots
+      ## Research Notes (per-question evidence + refinement history)
+    """
     lines: list[str] = []
-    exec_md = getattr(artifact, "_executive_md", "") or _fallback_executive_summary(artifact)
     lines.append("# Deep Search\n")
     lines.append(f"_Generated: {artifact.timestamp}_\n")
-    lines.append("## Task-Ready Summary\n")
-    lines.append(exec_md.rstrip() + "\n")
 
-    lines.append("## Ranked Hypotheses\n")
-    for i, h in enumerate(artifact.ranked_hypotheses, 1):
-        lines.append(f"{i}. {h}")
-    lines.append("")
+    lines.append("## Research Summary\n")
+    lines.append((artifact.intro or "_No summary produced._").rstrip() + "\n")
 
-    g = artifact.taskgen_guidance
-    lines.append("## Task-Generator Guidance\n")
-    lines.append("### Prefer First")
-    lines.extend(_render_guidance_items(g.prefer_first, numbered=True))
-    lines.append("\n### Deprioritize")
-    lines.extend(_render_guidance_items(g.deprioritize))
-    lines.append("\n### Reject")
-    lines.extend(_render_guidance_items(g.reject))
-    lines.append("\n### Open Measurements / Questions")
-    lines.extend(_render_guidance_items(g.open_questions))
-    lines.append("")
+    if artifact.directions:
+        lines.append(
+            f"## Optimization Directions ({len(artifact.directions)} candidates)\n"
+        )
+        lines.append(
+            "_Ranked by composite score (upside x confidence / cost). The "
+            "task generator chooses which to dispatch; each direction is a "
+            "complete, independent idea._\n"
+        )
+        for d in artifact.directions:
+            lines.append(f"### {d.direction_id}: {d.title}\n")
+            if d.bottleneck_addressed:
+                lines.append(f"- **Bottleneck:** {d.bottleneck_addressed}")
+            if d.mechanism:
+                lines.append(f"- **Mechanism:** {d.mechanism}")
+            if d.evidence:
+                lines.append(f"- **Evidence:** {d.evidence}")
+            if d.target:
+                lines.append(f"- **Target:** {d.target}")
+            if d.edit_kind:
+                lines.append(f"- **Edit kind:** {d.edit_kind}")
+            if d.expected_upside:
+                lines.append(f"- **Expected upside:** {d.expected_upside}")
+            cost_conf_bits = []
+            if d.implementation_cost:
+                cost_conf_bits.append(f"**Cost:** {d.implementation_cost}")
+            if d.confidence:
+                cost_conf_bits.append(f"**Confidence:** {d.confidence}")
+            if cost_conf_bits:
+                lines.append("- " + " | ".join(cost_conf_bits))
+            if d.kill_criterion:
+                lines.append(f"- **Kill criterion:** {d.kill_criterion}")
+            if d.rationale_for_rank:
+                lines.append(f"- **Why this rank:** {d.rationale_for_rank}")
+            lines.append("")
+    else:
+        lines.append("## Optimization Directions\n")
+        lines.append("_No directions produced._\n")
+
+    if artifact.open_measurements:
+        lines.append("## Open Measurements\n")
+        lines.append(
+            "_Performing these would let the engineering team re-rank or "
+            "merge directions._\n"
+        )
+        for m in artifact.open_measurements:
+            lines.append(f"- {m}")
+        lines.append("")
+
+    if artifact.rejected_directions:
+        lines.append("## Rejected Directions\n")
+        lines.append(
+            "_Ideas the research ruled out (mechanism doesn't apply, "
+            "hardware doesn't support, profile contradicts)._\n"
+        )
+        for r in artifact.rejected_directions:
+            lines.append(f"- {r}")
+        lines.append("")
 
     if artifact.blindspots:
-        lines.append("## Open Gaps\n")
+        lines.append("## Blindspots Surfaced\n")
         for b in artifact.blindspots[:10]:
             tag = f"round {b.round}" if b.round else ""
             lines.append(f"- **{b.description}** ({tag}) - {b.why_it_matters}".rstrip())
         lines.append("")
 
     lines.append("## Research Notes\n")
+    lines.append(
+        "_Per-question evidence, citations, and refinement history. "
+        "Useful for auditing how each direction above was derived._\n"
+    )
     for a in artifact.answers[:12]:
         lines.append(f"### Q ({a.source_stage}, status={a.status}): {a.question}")
         lines.append("")
-        lines.append(_truncate_words(a.answer, 140))
+        # Demote any ## / ### headers in the model's answer text so they
+        # don't bleed through as top-level Markdown sections of the artifact.
+        ans_text = re.sub(r"(?m)^(#{2,3})(\s)", r"#####\2", _truncate_words(a.answer, 140))
+        lines.append(ans_text)
         if a.affected:
             lines.append(f"\n**Affected:** {', '.join(a.affected)}")
         if a.evidence:
@@ -1151,166 +1333,11 @@ def _render_deep_search_md(artifact: DeepSearchArtifact) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _render_guidance_items(items: list[str], *, numbered: bool = False) -> list[str]:
-    if not items:
-        return ["- (none)"]
-    out: list[str] = []
-    for i, item in enumerate(items, 1):
-        text = _format_guidance_item(item)
-        prefix = f"{i}. " if numbered else "- "
-        out.append(prefix + text)
-    return out
-
-
-def _format_guidance_item(item: Any) -> str:
-    """Render task guidance compactly, including dict-shaped model output.
-
-    The model sometimes returns small objects even though the schema stores
-    guidance as strings. Keep the Markdown readable instead of dumping Python
-    dict reprs into the main artifact. When no explicit id/title/strategy
-    name is present, we omit the bold-prefixed title entirely rather than
-    inventing a placeholder like "**Bet**".
-    """
-    if isinstance(item, dict):
-        title = item.get("id") or item.get("title") or item.get("strategy")
-        target = item.get("target") or item.get("target_files_or_functions")
-        edit = item.get("edit_pattern") or item.get("strategy") or item.get("thesis")
-        why = item.get("expected_speedup_mechanism") or item.get("expected_upside")
-        kill = item.get("validation_kill_criterion") or item.get("kill_criteria")
-        sources = item.get("sources") or item.get("source_pointers") or item.get("evidence")
-        parts: list[str] = []
-        if title:
-            parts.append(f"**{title}**")
-        if target:
-            parts.append(f"Target: {target}")
-        if edit:
-            parts.append(f"Edit: {edit}")
-        if why:
-            parts.append(f"Why: {why}")
-        if kill:
-            parts.append(f"Kill: {kill}")
-        if sources:
-            parts.append(f"Sources: {sources}")
-        if not parts:
-            # Last-resort: render the bare dict so the run is still inspectable.
-            return _truncate_words(json.dumps(item, ensure_ascii=False), 120)
-        return " | ".join(_truncate_words(str(p), 70) for p in parts if p)
-    return _truncate_words(str(item), 120)
-
-
 def _truncate_words(text: str, max_words: int) -> str:
     words = text.strip().split()
     if len(words) <= max_words:
         return text.strip()
     return " ".join(words[:max_words]).rstrip() + " ..."
-
-
-def _fallback_executive_summary(artifact: DeepSearchArtifact) -> str:
-    g = artifact.taskgen_guidance
-    bits: list[str] = []
-    if artifact.facts.bottleneck_type:
-        bits.append(f"Bottleneck: **{artifact.facts.bottleneck_type}**.")
-    if g.prefer_first:
-        bits.append(f"Top recommendation: {g.prefer_first[0]}.")
-    if not bits:
-        bits.append("No executive summary produced.")
-    return " ".join(bits)
-
-
-# ---------------------------------------------------------------------------
-# Experimental directions pass
-# ---------------------------------------------------------------------------
-
-
-def _experimental_pass(
-    model: Any,
-    inputs: DRAInputs,
-    facts: Facts,
-    deep_search: DeepSearchArtifact,
-    budget: CallBudget,
-) -> ExperimentalDirectionsArtifact:
-    summary = {
-        "ranked_hypotheses": deep_search.ranked_hypotheses,
-        "taskgen_guidance": deep_search.taskgen_guidance.to_dict(),
-    }
-    prompt = prompts.EXPERIMENTAL_PROMPT.format(
-        facts_json=_json(facts.to_dict()),
-        deep_search_summary_json=_json(summary),
-    )
-    payload = _llm_json(
-        model,
-        prompt,
-        fallback={"directions": []},
-        budget=budget,
-        stage_tag="experimental_pass",
-        dump_dir=inputs.output_dir,
-    )
-
-    directions: list[ExperimentalDirection] = []
-    for d in payload.get("directions") or []:
-        if not isinstance(d, dict):
-            continue
-        thesis = str(d.get("thesis", "")).strip()
-        if not thesis:
-            continue
-        directions.append(
-            ExperimentalDirection(
-                direction_id=str(d.get("direction_id") or _short_id()),
-                thesis=thesis,
-                why_orthogonal=str(d.get("why_orthogonal", "")).strip(),
-                assumption_challenged=str(d.get("assumption_challenged", "")).strip(),
-                strategy_family=str(d.get("strategy_family", "")).strip(),
-                target_files_or_functions=_str_list(d.get("target_files_or_functions")),
-                expected_upside=str(d.get("expected_upside", "")).strip(),
-                implementation_cost=str(d.get("implementation_cost", "")).strip(),
-                kill_criteria=str(d.get("kill_criteria", "")).strip(),
-                notes_for_taskgen=str(d.get("notes_for_taskgen", "")).strip(),
-            )
-        )
-
-    return ExperimentalDirectionsArtifact(
-        inputs=inputs.to_dict_for_artifact(),
-        directions=directions,
-    )
-
-
-def _write_experimental(
-    artifact: ExperimentalDirectionsArtifact, out_dir: Path
-) -> dict[str, Path]:
-    md_path = out_dir / "experimental_directions.md"
-    md_path.write_text(_render_experimental_md(artifact), encoding="utf-8")
-    return {"experimental_md": md_path}
-
-
-def _render_experimental_md(artifact: ExperimentalDirectionsArtifact) -> str:
-    lines: list[str] = []
-    lines.append("# Experimental Directions\n")
-    lines.append(f"_Generated: {artifact.timestamp}_\n")
-    if not artifact.directions:
-        lines.append("_No directions produced._\n")
-        return "\n".join(lines)
-
-    for d in artifact.directions:
-        lines.append(f"## {d.direction_id}: {d.thesis}\n")
-        if d.why_orthogonal:
-            lines.append(f"- **Why orthogonal:** {d.why_orthogonal}")
-        if d.assumption_challenged:
-            lines.append(f"- **Assumption challenged:** {d.assumption_challenged}")
-        if d.strategy_family:
-            lines.append(f"- **Strategy family:** {d.strategy_family}")
-        if d.target_files_or_functions:
-            lines.append(f"- **Targets:** {', '.join(d.target_files_or_functions)}")
-        if d.expected_upside:
-            lines.append(f"- **Expected upside:** {d.expected_upside}")
-        if d.implementation_cost:
-            lines.append(f"- **Cost:** {d.implementation_cost}")
-        if d.kill_criteria:
-            lines.append(f"- **Kill criteria:** {d.kill_criteria}")
-        if d.notes_for_taskgen:
-            lines.append(f"- **Notes for taskgen:** {d.notes_for_taskgen}")
-        lines.append("")
-
-    return "\n".join(lines).rstrip() + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -1753,7 +1780,19 @@ def _str_list(value: Any) -> list[str]:
     if isinstance(value, str):
         return [value]
     if isinstance(value, list):
-        return [_format_guidance_item(v) if isinstance(v, dict) else str(v) for v in value if v is not None]
+        out: list[str] = []
+        for v in value:
+            if v is None:
+                continue
+            if isinstance(v, dict):
+                # Compact dict-shaped items into one short line so callers
+                # that expect list[str] keep working when the model emits
+                # small structured records by mistake.
+                bits = [f"{k}: {v[k]}" for k in v if isinstance(v[k], (str, int, float))]
+                out.append(_truncate_words(" | ".join(bits) or json.dumps(v, ensure_ascii=False), 60))
+            else:
+                out.append(str(v))
+        return out
     return []
 
 

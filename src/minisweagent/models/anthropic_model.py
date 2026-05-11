@@ -6,6 +6,11 @@ from minisweagent.models.litellm_model import LitellmModel, LitellmModelConfig
 from minisweagent.models.utils.cache_control import set_cache_control
 from minisweagent.models.utils.key_per_thread import get_key_per_thread
 
+# GPT-only model_kwargs that LiteLLM forwards to providers but Anthropic 400s on.
+# Stripped at construction time so users can share a single model_kwargs block
+# across model_class values (e.g. amd_llm vs anthropic_model).
+_GPT_ONLY_KEYS: tuple[str, ...] = ("reasoning", "reasoning_effort", "text", "verbosity")
+
 
 class AnthropicModelConfig(LitellmModelConfig):
     set_cache_control: Literal["default_end"] | None = "default_end"

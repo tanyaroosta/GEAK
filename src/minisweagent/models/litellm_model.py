@@ -238,6 +238,14 @@ def _merge_completion_kwargs(
 ) -> dict[str, Any]:
     merged = config.model_kwargs | call_kwargs | asdict(config)
     filtered = {k: v for k, v in merged.items() if k in LITELLM_COMPLETION_PARAM_KEYS}
+    # Drop empty/None reasoning-style params. AmdLlmModelConfig declares
+    # `reasoning: dict = field(default_factory=dict)`, so an unconfigured model
+    # leaks `reasoning={}` via asdict(config). Anthropic 400s on it
+    # ("reasoning: Extra inputs are not permitted"); other providers ignore it.
+    for k in ("reasoning", "reasoning_effort", "text", "verbosity"):
+        v = filtered.get(k)
+        if v is None or v == {} or v == "":
+            filtered.pop(k, None)
     # Omit api_key from the completion call when unset so LiteLLM can read provider keys
     # from the environment (e.g. OPENAI_API_KEY, AZURE_API_KEY); passing None/"" would override that.
     ak = filtered.get("api_key")

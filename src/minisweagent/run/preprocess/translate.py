@@ -355,8 +355,26 @@ def run_translation(
                 result["translation_self_review"] = "skipped"
                 break
 
-            _print("  Running self-review (op + efficiency audit)...")
+            # -- Deterministic allowlist gate (runs before LLM review) --
+            compute_violations = _detect_compute_fallbacks_in_forward(candidate_path)
             approved = _detect_approved_fallbacks(candidate_path, kb_content)
+            approved_ops = {a["op"] for a in approved}
+            violations = [v for v in compute_violations if v["op"] not in approved_ops]
+
+            if violations:
+                _print(f"  Allowlist gate: {len(violations)} compute fallback(s) in forward():")
+                feedback_lines = ["Deterministic scan found PyTorch compute ops in forward() that must be replaced:\n"]
+                for v in violations:
+                    _print(f"    - {v['op']} -> {v['replacement']}")
+                    feedback_lines.append(f"- REPLACE {v['op']} with {v['replacement']}")
+                feedback_lines.append("\nRewrite forward() to eliminate ALL PyTorch compute ops listed above.")
+                result["translation_allowlist_violations"] = [v["op"] for v in violations]
+                best_attempt_errors.append("\n".join(feedback_lines))
+                result["translation_success"] = False
+                result["translation_kernel_path"] = None
+                continue
+
+            _print("  Running self-review (op + efficiency audit)...")
             if approved:
                 _print(f"  Pre-approved fallbacks: {[a['op'] for a in approved]}")
             review_result = _run_self_review(
@@ -431,6 +449,103 @@ def run_translation(
     (output_dir / "translation_result.json").write_text(json.dumps(result, indent=2, default=str))
 
     return result
+
+
+_STRUCTURAL_ALLOWLIST = frozenset(
+    {
+        # Tensor creation
+        "torch.empty", "torch.zeros", "torch.ones", "torch.randn", "torch.rand",
+        "torch.empty_like", "torch.zeros_like", "torch.ones_like",
+        "torch.randn_like", "torch.rand_like",
+        "torch.full", "torch.full_like", "torch.arange", "torch.linspace",
+        "torch.tensor",
+        # Module structure
+        "nn.Parameter", "nn.Module", "register_buffer",
+        # RNG / determinism
+        "torch.manual_seed", "torch.random.get_rng_state", "torch.random.set_rng_state",
+        "torch.cuda.get_rng_state", "torch.cuda.set_rng_state",
+        # Device / stream
+        "torch.cuda.current_stream", "torch.cuda.synchronize",
+        "torch.cuda.is_available", "torch.cuda.device_count",
+        # Context managers
+        "torch.no_grad", "torch.inference_mode",
+        # Data layout (im2col, padding)
+        "F.unfold", "F.pad",
+    }
+)
+
+_REPLACEMENT_HINTS: dict[str, str] = {
+    "nn.Linear": "compile_preshuffle_gemm_a8 — extract weights with nn.Parameter, preshuffle, delete nn.Linear (see KB gemm.md)",
+    "F.linear": "compile_preshuffle_gemm_a8 (see KB gemm.md)",
+    "torch.mm": "compile_preshuffle_gemm_a8 (see KB gemm.md)",
+    "torch.matmul": "compile_preshuffle_gemm_a8 (see KB gemm.md)",
+    "torch.bmm": "reshape batch into M dimension + compile_preshuffle_gemm_a8, or build_flash_attn_func_module for attention (see KB gemm.md)",
+    "torch.addmm": "compile_preshuffle_gemm_a8 (see KB gemm.md)",
+    "F.conv2d": "F.unfold (im2col) + compile_preshuffle_gemm_a8 + reshape (see KB conv_pool_bn.md)",
+    "nn.Conv2d": "F.unfold (im2col) + compile_preshuffle_gemm_a8 — extract weights, delete nn.Conv2d (see KB conv_pool_bn.md)",
+    "torch.miopen_convolution": "F.unfold (im2col) + compile_preshuffle_gemm_a8 (see KB conv_pool_bn.md)",
+    "torch.cudnn_convolution": "F.unfold (im2col) + compile_preshuffle_gemm_a8 (see KB conv_pool_bn.md)",
+    "F.batch_norm": "custom @flyc.kernel with arith scale/shift (see KB conv_pool_bn.md)",
+    "nn.BatchNorm2d": "custom @flyc.kernel — extract params, delete nn.BatchNorm2d (see KB conv_pool_bn.md)",
+    "torch.native_batch_norm": "custom @flyc.kernel with arith scale/shift (see KB conv_pool_bn.md)",
+    "F.max_pool2d": "custom @flyc.kernel with arith.maximumf (see KB conv_pool_bn.md)",
+    "nn.MaxPool2d": "custom @flyc.kernel with arith.maximumf (see KB conv_pool_bn.md)",
+    "F.scaled_dot_product_attention": "build_flash_attn_func_module (see KB attention.md)",
+    "F.relu": "custom @flyc.kernel with arith.maximumf(v, zero)",
+    "F.gelu": "custom @flyc.kernel (see GELU template in KB guide.md)",
+    "F.silu": "custom @flyc.kernel (see Swish example in KB guide.md)",
+    "F.sigmoid": "custom @flyc.kernel: 1/(1+exp2(-x*log2e))",
+    "F.softmax": "build_softmax_module (see KB guide.md)",
+    "torch.softmax": "build_softmax_module (see KB guide.md)",
+    "torch.sigmoid": "custom @flyc.kernel: 1/(1+exp2(-x*log2e))",
+    "torch.tanh": "custom @flyc.kernel: 2*sigmoid(2x)-1 (see GELU template in KB guide.md)",
+    "torch.exp": "custom @flyc.kernel: (x * log2e).exp2()",
+    "torch.sqrt": "custom @flyc.kernel: arith.math_sqrt",
+}
+
+
+def _detect_compute_fallbacks_in_forward(candidate_path: Path) -> list[dict]:
+    """Deterministic allowlist scan of forward() for non-structural PyTorch ops.
+
+    Returns a list of violations (op + replacement hint). Empty list = clean.
+    Unlike the LLM self-review, this cannot be fooled.
+    """
+    import re as _re
+
+    code = candidate_path.read_text()
+    code_no_comments = _re.sub(r'""".*?"""', '', code, flags=_re.DOTALL)
+    code_no_comments = _re.sub(r"'''.*?'''", '', code_no_comments, flags=_re.DOTALL)
+    lines = [ln for ln in code_no_comments.splitlines() if not ln.lstrip().startswith("#")]
+    code_no_comments = "\n".join(lines)
+
+    forward_start = code_no_comments.find("def forward(")
+    if forward_start == -1:
+        return []
+
+    next_def = code_no_comments.find("\ndef ", forward_start + 1)
+    forward_code = code_no_comments[forward_start:next_def] if next_def != -1 else code_no_comments[forward_start:]
+
+    violations: list[dict] = []
+    seen: set[str] = set()
+
+    torch_calls = _re.findall(r'(?:torch|F|nn)\.\w+(?:\.\w+)*', forward_code)
+    for call in torch_calls:
+        if call in seen:
+            continue
+        seen.add(call)
+
+        if call in _STRUCTURAL_ALLOWLIST:
+            continue
+
+        if any(call.startswith(pfx) for pfx in (
+            "torch.Tensor", "torch.cuda.Stream",
+        )):
+            continue
+
+        hint = _REPLACEMENT_HINTS.get(call, "custom @flyc.kernel or pre-built FlyDSL kernel")
+        violations.append({"op": call, "replacement": hint})
+
+    return violations
 
 
 _NO_EQUIVALENT_OPS = frozenset(

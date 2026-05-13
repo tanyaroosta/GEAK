@@ -459,19 +459,39 @@ _STRUCTURAL_ALLOWLIST = frozenset(
         "torch.randn_like", "torch.rand_like",
         "torch.full", "torch.full_like", "torch.arange", "torch.linspace",
         "torch.tensor",
+        # Dtype constants
+        "torch.float16", "torch.float32", "torch.float64",
+        "torch.bfloat16", "torch.half", "torch.float", "torch.double",
+        "torch.int8", "torch.int16", "torch.int32", "torch.int64",
+        "torch.uint8", "torch.long", "torch.int", "torch.short",
+        "torch.bool", "torch.complex64", "torch.complex128",
+        # Tensor shape / view / indexing
+        "torch.reshape", "torch.flatten", "torch.unsqueeze", "torch.squeeze",
+        "torch.cat", "torch.stack", "torch.split", "torch.chunk",
+        "torch.narrow", "torch.index_select", "torch.gather",
+        "torch.permute", "torch.transpose", "torch.contiguous_format",
         # Module structure
-        "nn.Parameter", "nn.Module", "register_buffer",
+        "nn.Parameter", "nn.Module", "nn.ModuleList", "nn.Sequential",
+        "nn.ModuleDict", "nn.Identity", "register_buffer",
         # RNG / determinism
         "torch.manual_seed", "torch.random.get_rng_state", "torch.random.set_rng_state",
         "torch.cuda.get_rng_state", "torch.cuda.set_rng_state",
         # Device / stream
         "torch.cuda.current_stream", "torch.cuda.synchronize",
         "torch.cuda.is_available", "torch.cuda.device_count",
+        "torch.device",
         # Context managers
         "torch.no_grad", "torch.inference_mode",
         # Data layout (im2col, padding)
         "F.unfold", "F.pad",
+        # Type checking / assertions
+        "torch.is_tensor", "torch.is_floating_point",
     }
+)
+
+_STRUCTURAL_PREFIXES = (
+    "torch.Tensor", "torch.cuda.Stream", "torch.cuda.Event",
+    "torch.nn.", "nn.Module",
 )
 
 _REPLACEMENT_HINTS: dict[str, str] = {
@@ -537,9 +557,7 @@ def _detect_compute_fallbacks_in_forward(candidate_path: Path) -> list[dict]:
         if call in _STRUCTURAL_ALLOWLIST:
             continue
 
-        if any(call.startswith(pfx) for pfx in (
-            "torch.Tensor", "torch.cuda.Stream",
-        )):
+        if any(call.startswith(pfx) for pfx in _STRUCTURAL_PREFIXES):
             continue
 
         hint = _REPLACEMENT_HINTS.get(call, "custom @flyc.kernel or pre-built FlyDSL kernel")

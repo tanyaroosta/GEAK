@@ -180,6 +180,20 @@ def get_init_inputs():
     return [4096, 4096]
 ```
 
+### Multi-Projection Pattern (Transformer Blocks)
+
+For models with multiple `nn.Linear` projections (e.g. QKV, output, MLP in a
+transformer block), apply the same init-only pattern to **each** projection:
+
+1. Create a temporary `nn.Linear` to get correctly-initialized weights
+2. Extract `.weight.data` and `.bias.data` as `nn.Parameter`
+3. **Delete** the `nn.Linear` (`del` it — it must NOT appear in `forward()`)
+4. Preshuffle each weight once, compile a separate GEMM for each (N, K pair)
+5. In `forward()`, call each compiled GEMM launcher — zero `nn.Linear` calls
+
+This applies to `c_attn`, `c_proj`, `c_fc` in GPT-style blocks, `q_proj`,
+`k_proj`, `v_proj`, `out_proj` in attention modules, and any other `nn.Linear`.
+
 ## GEMM + Reduction Fusion: Replace GEMM with Custom Kernel
 
 When a GEMM is **immediately followed by a reduction** (e.g., `sum`, `mean`), the

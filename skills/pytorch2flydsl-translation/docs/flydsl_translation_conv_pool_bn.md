@@ -395,6 +395,37 @@ When the pattern is Conv+BN+ReLU, the preferred approach is:
 - Use GEMM for Conv, then a fused BN+ReLU `@flyc.kernel` that applies `max(0, x * scale + shift)`
 - This keeps the GEMM clean and handles bias/activation in a single element-wise kernel
 
+### Init-Only Pattern for Multi-Layer Networks
+
+For models with multiple Conv2d and BatchNorm2d layers (ResNet, VGG, etc.),
+apply the same init-only pattern used for nn.Linear: create the PyTorch module
+temporarily to get correctly-initialized weights, extract the parameters, then
+delete the module. The `forward()` method must contain **zero** calls to
+`nn.Conv2d`, `nn.BatchNorm2d`, `F.conv2d`, or `F.batch_norm`.
+
+For each Conv2d: extract `.weight.data`, reshape to `(out_ch, K)`, preshuffle,
+compile GEMM. For each BatchNorm2d: extract `.weight`, `.bias`,
+`.running_mean`, `.running_var`, pre-compute scale/shift tensors.
+
+### Precision-Preserving Patterns for Multi-Layer Networks
+
+When translating multi-layer networks (ResNet, VGG) to fp16, precision errors
+compound across Conv -> BN -> ReLU -> Conv -> BN -> residual chains. The fp16
+GEMM output truncates fp32 MFMA accumulators, and each subsequent BN
+scale/shift operation amplifies the error. To minimize this:
+
+1. **Compute BN in fp32**: After the fp16 GEMM, extend the output to fp32
+   (`x.float()`), apply BN scale/shift in fp32, then truncate back to fp16
+   only at the end. This halves the number of truncation points.
+2. **Residual add in fp32**: Before adding the skip connection, extend both
+   operands to fp32 (`identity.float() + out.float()`), then truncate once.
+3. **Pre-compute BN scale/shift in fp32**: Keep `self._scale` and `self._shift`
+   as fp32 tensors. The element-wise `@flyc.kernel` should load the BN
+   parameters in fp32 and only truncate the final output.
+
+These patterns add negligible runtime cost (element-wise fp32 ops are fast)
+but can make the difference between PASS and FAIL on correctness checks.
+
 ## Summary
 
 | PyTorch op | FlyDSL translation | Approach |

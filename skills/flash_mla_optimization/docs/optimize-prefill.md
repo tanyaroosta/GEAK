@@ -1,10 +1,10 @@
 # Optimize Sparse Attention Prefill Triton Kernel
 
-You are an expert GPU kernel optimization engineer. Your task is to optimize the MLA (Multi-head Latent Attention) sparse attention **prefill** Triton kernel step by step, starting from the initial naive implementation in `tests/triton_mla_kernels_optimized.py`.
+You are an expert GPU kernel optimization engineer. Your task is to optimize the MLA (Multi-head Latent Attention) sparse attention **prefill** Triton kernel step by step, starting from the initial naive implementation in `tests/triton_mla_kernels_prefill_optimized.py`.
 
 ## Starting Point
 
-The initial kernel file `tests/triton_mla_kernels_optimized.py` (183 lines) contains:
+The initial kernel file `tests/triton_mla_kernels_prefill_optimized.py` (183 lines) contains:
 - A Python wrapper `triton_sparse_attn_fwd_optimized()` that:
   - Uses `kv.index_select()` to pre-gather all topk KV entries into a dense `[s_q, topk, d_qk]` tensor
   - Calls `.contiguous()` on inputs
@@ -13,9 +13,12 @@ The initial kernel file `tests/triton_mla_kernels_optimized.py` (183 lines) cont
 - A Triton kernel `_multihead_sparse_attention_kernel` with:
   - Fixed block sizes: BLOCK_H=64, BLOCK_N=32, BLOCK_D=512 (full d_qk in one tile)
   - Grid: `(s_q, cdiv(h_q, BLOCK_H))`
-  - Online softmax using `tl.exp`
-  - Full float32 computation
+  - Online softmax using `tl.exp` (not `tl.math.exp2`)
+  - Full float32 computation, single output (fp32 only, bf16 converted in Python)
   - Reads from pre-gathered `GatheredKV` and `InvalidMask` tensors
+  - `acc` shape is `[BLOCK_H, BLOCK_D]` — V reuses the same `k_ptrs` as K (line 82)
+  - `pid_sq` is int32 (no int64 cast — will overflow for large s_q like 70000)
+  - `alpha = 1.0` when `m_i == -inf` (should be `0.0` — numerically equivalent when `acc` is zero, but semantically incorrect and fragile)
 
 Available for validation:
 - **Reference**: `tests/ref.py` -> `ref_sparse_attn_fwd()`
@@ -213,6 +216,8 @@ if topk_length is not None:
 
 **Goal**: Reduce register pressure by processing d_qk in BLOCK_D-sized chunks for the QK dot product, while keeping a single full-width accumulator for P*V.
 
+**Naming convention**: The starting kernel uses `BLOCK_H` for the head-tiling dimension. Rename to `BLOCK_M` (standard convention: M=rows of output tile, N=columns being reduced over). Update all references: `BLOCK_H→BLOCK_M`, `offs_h→offs_m`, `mask_h→mask_m`, `pid_h_block→pid_m`.
+
 **What to do**:
 1. Change from BLOCK_D=512 to BLOCK_D as a tunable constexpr (64 or 128). Recommended: **BLOCK_D=128**.
 
@@ -244,26 +249,50 @@ pv = tl.dot(p.to(tl.bfloat16), v)
 acc = acc * alpha[:, None] + pv.to(tl.float32)
 ```
 
-4. Load V separately after softmax is computed (not alongside K).
+4. Load V using a **separate `offs_dv = tl.arange(0, d_v)`** — do NOT reuse `k_ptrs` for V loading. The starting kernel reuses `k_ptrs` (line 82: `v = tl.load(k_ptrs, ...)`), which only works when BLOCK_D >= d_v. With chunked d_qk (BLOCK_D=128 < d_v=512), you must use independent V pointers:
+```python
+v_ptrs = KV + kv_row_base[:, None] + offs_dv[None, :] * stride_kv_d
+v = tl.load(v_ptrs, mask=valid[:, None], other=0.0)
+```
 
 **Why**: 
 - BLOCK_D=512 requires too many registers per thread, limiting GPU occupancy. With BLOCK_D=128, the d_qk=512 case runs 4 QK iterations with much lower register pressure.
 - Because `d_v` is `tl.constexpr` (declared in Phase 2), the accumulator `[BLOCK_M, d_v]` is compile-time sized. This enables a single V load + single dot per tile instead of 4 separate load/dot/rescale operations.
+- The starting kernel's trick of reusing `k_ptrs` for V breaks when BLOCK_D < d_v. Separate `offs_dv` is required.
 
 **Anti-pattern to avoid**: Do NOT split the accumulator into 4 parts (`acc0`, `acc1`, `acc2`, `acc3` each of `[BLOCK_M, BLOCK_D]`). This quadruples the rescale operations (`acc0 *= alpha`, `acc1 *= alpha`, ...), quadruples V loads, and makes output store code 4x longer. With `d_v` as constexpr, a single `[BLOCK_M, d_v]` accumulator is both simpler and more efficient.
 
 ---
 
-### Phase 7: Remove Divergent Execution
+### Phase 7: Remove Divergent Execution + Fix Alpha Semantics
 
-**Goal**: Eliminate warp-divergent conditional branches in the inner loop.
+**Goal**: Eliminate warp-divergent conditional branches in the inner loop and fix the online softmax rescaling.
 
 **What to do**:
 1. Replace `if/else` branches with predicated `tl.where` operations
 2. Ensure conditions like `valid` are applied uniformly via masking, not branching
 3. Remove any branches that check per-thread conditions — use `tl.where(condition, value_a, value_b)` instead
+4. **Fix alpha when `m_i == -inf`**: The starting kernel uses `alpha = 1.0` when `m_i == -inf` (line 75). Change to `alpha = 0.0`:
+```python
+# Starting kernel (wrong semantics):
+alpha = tl.where(m_i == float("-inf"), 1.0, tl.exp(m_i - m_new))
 
-**Why**: GPU warps execute in lockstep. A divergent branch serializes execution — both paths run, but one is masked. Predicated ops achieve the same result without the branch overhead.
+# Fixed:
+alpha = tl.where(m_i == NEG_INF, 0.0, tl.math.exp2((m_i - m_new) * LOG2E))
+```
+When no valid tokens have been seen yet (`m_i == -inf`), the old accumulator should be zeroed out (alpha=0), not preserved (alpha=1). The starting kernel gets away with alpha=1 only because `acc` and `l_i` are initialized to zero — but this is fragile and semantically wrong.
+
+5. Similarly, fix `p` computation to use predicated `tl.where` instead of `tl.exp` + post-hoc masking:
+```python
+# Starting kernel:
+p_raw = tl.exp(scores - m_new[:, None])
+p = tl.where(scores == float("-inf"), 0.0, p_raw)
+
+# Fixed (also uses exp2 for speed):
+p = tl.where(qk == NEG_INF, 0.0, tl.math.exp2((qk - m_new[:, None]) * LOG2E))
+```
+
+**Why**: GPU warps execute in lockstep. A divergent branch serializes execution — both paths run, but one is masked. Predicated ops achieve the same result without the branch overhead. The alpha fix ensures correct semantics regardless of accumulator initialization.
 
 ---
 
@@ -391,13 +420,18 @@ Note: Autotune removed because:
 
 ## Verification
 
-After each phase:
+After each phase, run the full test suite:
 ```bash
 cd tests
-python test_flash_mla_sparse_prefill_triton_v1.py correctness   # correctness only
-python test_flash_mla_sparse_prefill_triton_v1.py perf           # performance only
-python test_flash_mla_sparse_prefill_triton_v1.py                # all
+python test_flash_mla_sparse_prefill_triton_v1.py
 ```
+
+The test file runs all cases sequentially: correctness cases (with `check_correctness=True`, `num_runs=0`), corner cases, and performance cases (with `num_runs>0`). There are no command-line flags — all cases always run.
+
+**Expected failures with the starting kernel:**
+- **OOM on large corner cases**: `(1234, 4321, 4096)`, `(4096, 2048, 2048)` etc. will fail because `gathered_kv` exceeds GPU memory. Eliminating pre-gather (Phase 2) fixes this.
+- **s_q=70000 pointer overflow**: int32 `pid_sq` overflows in pointer arithmetic, producing wrong results. Casting to int64 (Phase 8) fixes this.
+- **d_qk=576 with BLOCK_D=512**: The starting kernel uses `BLOCK_D=512` for `d_qk<=512`. For `d_qk=576` it falls back to `BLOCK_D=1024`, which works but wastes registers. Chunked processing (Phase 6) handles this efficiently.
 
 ## Key Constants
 
@@ -411,7 +445,7 @@ python test_flash_mla_sparse_prefill_triton_v1.py                # all
 
 ## Key Files
 
-- Initial kernel: `tests/triton_mla_kernels_optimized.py`
+- Initial kernel: `tests/triton_mla_kernels_prefill_optimized.py`
 - Test: `tests/test_flash_mla_sparse_prefill_triton_v1.py`
 - Reference: `tests/ref.py` -> `ref_sparse_attn_fwd()`
 - Lib: `tests/lib.py` (test param definitions, testcase generation)

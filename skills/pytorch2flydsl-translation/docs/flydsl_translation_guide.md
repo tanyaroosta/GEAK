@@ -207,6 +207,40 @@ sigmoid = fx.arith.divf(one_vec, denom)
 swish = fx.arith.mulf(vI, sigmoid)
 ```
 
+### GELU (Tanh Approximation) Translation
+
+PyTorch `F.gelu` with `approximate='tanh'` uses: `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
+Rewrite tanh via `tanh(z) = 2 * sigmoid(2z) - 1` and sigmoid via `1 / (1 + exp2(-z * log2(e)))`.
+
+```python
+# Inside @flyc.kernel, after loading vI (vector of f32):
+SQRT_2_OVER_PI = 0.7978845608028654
+C_COEFF = 0.044715
+LOG2E = 1.4426950408889634
+
+sqrt2pi_v = vector.broadcast(vec_type, arith.constant(SQRT_2_OVER_PI, type=T.f32()))
+coeff_v = vector.broadcast(vec_type, arith.constant(C_COEFF, type=T.f32()))
+log2e_v = vector.broadcast(vec_type, arith.constant(LOG2E, type=T.f32()))
+half_v = vector.broadcast(vec_type, arith.constant(0.5, type=T.f32()))
+one_v = vector.broadcast(vec_type, arith.constant(1.0, type=T.f32()))
+two_v = vector.broadcast(vec_type, arith.constant(2.0, type=T.f32()))
+
+# z = sqrt(2/pi) * (x + 0.044715 * x^3)
+x3 = fx.arith.mulf(vI, fx.arith.mulf(vI, vI))
+inner = fx.arith.addf(vI, fx.arith.mulf(coeff_v, x3))
+z = fx.arith.mulf(sqrt2pi_v, inner)
+
+# tanh(z) = 2 * sigmoid(2z) - 1
+two_z = fx.arith.mulf(two_v, z)
+neg_2z_log2e = fx.arith.mulf(fx.arith.negf(two_z), log2e_v)
+exp_val = neg_2z_log2e.exp2()
+sigmoid_2z = fx.arith.divf(one_v, fx.arith.addf(one_v, exp_val))
+tanh_z = fx.arith.subf(fx.arith.mulf(two_v, sigmoid_2z), one_v)
+
+# gelu = 0.5 * x * (1 + tanh_z)
+vO = fx.arith.mulf(half_v, fx.arith.mulf(vI, fx.arith.addf(one_v, tanh_z)))
+```
+
 ## Step 4: Using Pre-built Kernels
 
 For operations with pre-built FlyDSL kernels, use the builder API:

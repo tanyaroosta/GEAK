@@ -154,6 +154,42 @@ Follow these phases in order. Each phase is independently verifiable -- run corr
 
 ---
 
+## Reference Formulas
+
+Non-obvious mathematical identities and hardware-specific details that are hard to derive from code alone.
+
+### Online Softmax (exp2 form, faster on AMD)
+
+All `exp(x)` should be replaced with `exp2(x * LOG2E)` where `LOG2E = 1.4426950408889634`. This applies to:
+- Softmax rescaling: `alpha = exp2((m_old - m_new) * LOG2E)`
+- Attention weights: `p = exp2((qk - m) * LOG2E)`
+- When `m_i == -inf` (no valid tokens seen yet): `alpha` must be `0.0`, not `1.0`. The old accumulator should be zeroed, not preserved.
+
+### Attn_sink: Prefill Logsumexp Merge
+
+Prefill uses additive logsumexp merge (different from decode's multiplicative correction):
+- `new_lse = log(exp(kernel_lse) + exp(attn_sink))` (numerically stabilized via max subtraction)
+- `output *= exp(kernel_lse - new_lse)`
+
+Edge cases that MUST be handled (missing any one produces NaN):
+- `attn_sink == +inf`: `new_lse = +inf`, `output *= 0` (attn_sink dominates)
+- `attn_sink == -inf`: `new_lse = kernel_lse`, `output` unchanged
+- `kernel_lse == -inf`: `new_lse = attn_sink`, `output *= 0` (no valid KV tokens)
+- Both `-inf`: `new_lse = -inf`, `output = 0`
+
+### Index-based Validity (replaces InvalidMask)
+
+Validity is derived from raw indices, no separate mask tensor needed:
+- `valid = (raw_idx >= 0) & (raw_idx < s_kv)`
+- For safe loading: `safe_idx = where(valid, raw_idx, 0)` (clamp invalid to 0 to avoid OOB)
+- topk_length masking: set `indices[i] = -1` in Python where `i >= topk_length` -- kernel's existing `raw_idx >= 0` check handles it automatically
+
+### AMD CDNA Grid Dispatch Order
+
+`program_id(0)` is the fastest-varying dimension. For prefill, the standard grid is `(s_q, cdiv(h_q, BLOCK_M))` which is acceptable since each query position has independent KV access patterns.
+
+---
+
 ## Debugging Strategies
 
 ### Numerical Debugging

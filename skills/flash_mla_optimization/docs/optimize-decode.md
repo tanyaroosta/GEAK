@@ -261,6 +261,79 @@ triton_sparse_attn_decode(q, kv_scope, extra_kv_scope, ...)
 
 ---
 
+## Reference Formulas
+
+Non-obvious mathematical identities and hardware-specific details that are hard to derive from code alone.
+
+### Online Softmax (exp2 form, faster on AMD)
+
+All `exp(x)` should be replaced with `exp2(x * LOG2E)` where `LOG2E = 1.4426950408889634`. This applies to:
+- Softmax rescaling: `alpha = exp2((m_old - m_new) * LOG2E)`
+- Attention weights: `p = exp2((qk - m) * LOG2E)`
+- Accumulator correction: `acc *= exp2((m_old - m_new) * LOG2E)`
+
+### Attn_sink: Decode vs Prefill (different formulas)
+
+**Decode** uses a multiplicative sigmoid-like correction (NOT logsumexp merge):
+- `output *= l_i / (l_i + exp2((attn_sink - m_i) * LOG2E))`
+- When `l_i == 0` (lonely query): output = 0, LSE = +inf
+- This is equivalent to `output *= 1 / (1 + exp(attn_sink - lse))`
+
+**Prefill** uses logsumexp merge:
+- `new_lse = log(exp(kernel_lse) + exp(attn_sink))` (numerically stabilized)
+- `output *= exp(kernel_lse - new_lse)`
+- Must handle all 4 combinations of +inf/-inf in (kernel_lse, attn_sink)
+
+Using the wrong formula produces subtly wrong results that may pass loose tolerance checks.
+
+### FP8 Dequantization
+
+**E8M0 scale format (MODEL1)**: `scale = exp2(uint8_value - 127.0)` -- power-of-2 exponent only, no mantissa. Each uint8 byte encodes one scale value.
+
+**Dequantization**: `bf16_value = fp8_value.to(bf16) * scale`
+
+**NaN clamping after dequant**: `value = clamp(where(isnan(value), 0, value), -65504, +65504)` -- BF16 range is [-65504, 65504].
+
+### RoPE Byte-pair Reconstruction
+
+RoPE data is stored as raw bytes (not typed FP8). To reconstruct bf16:
+- Load two adjacent bytes: `lo` (even offset), `hi` (odd offset)
+- Combine: `uint16_val = lo.to(uint16) | (hi.to(uint16) << 8)`
+- Bitcast: `bf16_val = uint16_val.to(bf16, bitcast=True)`
+
+This is NOT the same as loading a bf16 -- the bytes must be manually reassembled because the KV cache stores them as raw uint8.
+
+### MODEL1 KV Cache Layout (d_qk=512)
+
+Per-token data (576 bytes total):
+- Bytes 0-447: FP8 nope data (7 tiles x 64 elements)
+- Bytes 448-575: RoPE data (64 bf16 values stored as 128 raw bytes)
+
+Per-token scales (8 bytes): 7 x E8M0 uint8 scales + 1 padding byte, stored at offset `block_size * 576` within each block.
+
+### V3.2 KV Cache Layout (d_qk=576)
+
+Per-token data (656 bytes total):
+- Bytes 0-511: FP8 nope data (4 tiles x 128 elements)
+- Bytes 512-527: 4 x float32 scales (inline, not E8M0)
+- Bytes 528-655: RoPE data (64 bf16 values stored as 128 raw bytes)
+
+### Split-K Online Softmax Combine
+
+To merge two partial results (out_a, lse_a) and (out_b, lse_b):
+- `max_lse = max(lse_a, lse_b)`
+- `w_a = exp(lse_a - max_lse)`, `w_b = exp(lse_b - max_lse)`
+- `output = (out_a * w_a + out_b * w_b) / (w_a + w_b)`
+- `lse = max_lse + log(w_a + w_b)`
+
+This is NOT a simple average -- each partial has its own normalization that must be respected.
+
+### AMD CDNA Grid Dispatch Order
+
+`program_id(0)` is the fastest-varying dimension. For cache locality, make the head dimension fast-varying and the token dimension slow-varying: `grid = (cdiv(h_q, BLOCK_H), total_tokens)`. This way consecutive CTAs share KV data in L1/L2.
+
+---
+
 ## Debugging Strategies
 
 When correctness tests fail during optimization, use these strategies to isolate the issue.

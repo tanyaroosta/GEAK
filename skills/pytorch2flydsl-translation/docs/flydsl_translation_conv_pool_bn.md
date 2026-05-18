@@ -384,16 +384,129 @@ their default mode (training). Check the source kernel: if it does not call
 
 ## Composing Multiple Ops (ResNet Pattern)
 
-For models like ResNet with `Conv2d + BatchNorm + ReLU + Conv2d + BatchNorm + skip + ReLU`:
+**CRITICAL: Multi-layer conv+BN networks MUST use fp32 intermediate precision.**
+Without fp32 intermediates, the fp16 GEMM output (truncated from fp32 MFMA
+accumulators) feeds into BN scale/shift which amplifies the truncation error.
+After two Conv->BN stages plus a residual add, the compounded error exceeds
+the correctness threshold (atol=0.01). This is a hardware-level precision
+issue — even a perfect translation will FAIL correctness checks without fp32
+intermediates.
 
-1. **Each Conv2d** gets its own preshuffle GEMM (compiled once in `__init__`)
-2. **Each BatchNorm** uses pre-computed scale/shift from its running stats
-3. **ReLU** should be applied via a separate `@flyc.kernel` (or fused into the BN kernel as `bn_relu_kernel`)
-4. **Residual add + ReLU** as a final element-wise `@flyc.kernel`
+### Required: fp32 Intermediate Precision
 
-When the pattern is Conv+BN+ReLU, the preferred approach is:
-- Use GEMM for Conv, then a fused BN+ReLU `@flyc.kernel` that applies `max(0, x * scale + shift)`
-- This keeps the GEMM clean and handles bias/activation in a single element-wise kernel
+Apply these rules to ALL multi-layer conv+BN translations:
+
+1. **After each GEMM**: cast fp16 output to fp32 with `.float()` before any
+   further computation. The GEMM itself stays fp16 (via `compile_preshuffle_gemm_a8`).
+2. **BN scale/shift in fp32**: keep `self._scale` and `self._shift` as fp32
+   tensors. Apply the affine transform in fp32: `out = x_fp32 * scale + shift`.
+3. **ReLU in fp32**: apply `max(0, x)` while still in fp32.
+4. **Residual add in fp32**: `identity.float() + out` — both sides in fp32.
+5. **Cast to fp16 ONCE** at the very end: `return result.half()`
+
+This adds negligible runtime cost but makes the difference between PASS and FAIL.
+
+### Init-Only Pattern
+
+For models with multiple Conv2d and BatchNorm2d layers, create the PyTorch
+module temporarily to get correctly-initialized weights, extract the parameters,
+then delete the module. The `forward()` method must contain **zero** calls to
+`nn.Conv2d`, `nn.BatchNorm2d`, `F.conv2d`, or `F.batch_norm`.
+
+### Complete ResNet Basic Block Example (fp32 intermediates)
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from kernels.preshuffle_gemm import compile_preshuffle_gemm_a8
+from tests.utils import shuffle_weight
+
+class Model(nn.Module):
+    def __init__(self, in_channels=64, out_channels=64, stride=1):
+        super().__init__()
+        K1 = in_channels * 3 * 3
+        K2 = out_channels * 3 * 3
+
+        # --- Extract weights from temporary PyTorch modules ---
+        tmp_conv1 = nn.Conv2d(in_channels, out_channels, 3, stride=stride, padding=1, bias=False)
+        tmp_bn1 = nn.BatchNorm2d(out_channels)
+        tmp_conv2 = nn.Conv2d(out_channels, out_channels, 3, stride=1, padding=1, bias=False)
+        tmp_bn2 = nn.BatchNorm2d(out_channels)
+
+        # Conv1: extract, reshape, preshuffle
+        w1 = tmp_conv1.weight.data.reshape(out_channels, K1).half().contiguous()
+        self.w1_shuffled = nn.Parameter(shuffle_weight(w1, layout=(16, 16)), requires_grad=False)
+        self.gemm1 = compile_preshuffle_gemm_a8(
+            M=0, N=out_channels, K=K1,
+            tile_m=64, tile_n=128, tile_k=128,
+            in_dtype="fp16", out_dtype="fp16", lds_stage=2)
+
+        # Conv2: extract, reshape, preshuffle
+        w2 = tmp_conv2.weight.data.reshape(out_channels, K2).half().contiguous()
+        self.w2_shuffled = nn.Parameter(shuffle_weight(w2, layout=(16, 16)), requires_grad=False)
+        self.gemm2 = compile_preshuffle_gemm_a8(
+            M=0, N=out_channels, K=K2,
+            tile_m=64, tile_n=128, tile_k=128,
+            in_dtype="fp16", out_dtype="fp16", lds_stage=2)
+
+        # BN1: pre-compute scale/shift in FP32
+        self.bn1_scale = nn.Parameter(
+            (tmp_bn1.weight / torch.sqrt(tmp_bn1.running_var + tmp_bn1.eps)).float(),
+            requires_grad=False)
+        self.bn1_shift = nn.Parameter(
+            (tmp_bn1.bias - tmp_bn1.running_mean * self.bn1_scale.data).float(),
+            requires_grad=False)
+
+        # BN2: pre-compute scale/shift in FP32
+        self.bn2_scale = nn.Parameter(
+            (tmp_bn2.weight / torch.sqrt(tmp_bn2.running_var + tmp_bn2.eps)).float(),
+            requires_grad=False)
+        self.bn2_shift = nn.Parameter(
+            (tmp_bn2.bias - tmp_bn2.running_mean * self.bn2_scale.data).float(),
+            requires_grad=False)
+
+        del tmp_conv1, tmp_bn1, tmp_conv2, tmp_bn2
+        self.stride = stride
+
+    def _conv_gemm(self, x, w_shuffled, gemm_fn, C_out, K,
+                   kernel_size=3, stride=1, padding=1):
+        B, C_in, H_in, W_in = x.shape
+        patches = F.unfold(x, kernel_size=kernel_size, stride=stride, padding=padding)
+        L = patches.shape[2]
+        patches_2d = patches.transpose(1, 2).reshape(B * L, K).half().contiguous()
+        M = B * L
+        output = torch.empty(M, C_out, device=x.device, dtype=torch.float16)
+        scale = torch.empty(0, device=x.device, dtype=torch.float32)
+        gemm_fn(output.view(-1), patches_2d.view(-1), w_shuffled.view(-1),
+                scale, scale, M, C_out, torch.cuda.current_stream())
+        H_out = (H_in + 2 * padding - kernel_size) // stride + 1
+        W_out = (W_in + 2 * padding - kernel_size) // stride + 1
+        return output.reshape(B, H_out, W_out, C_out).permute(0, 3, 1, 2)
+
+    def forward(self, x):
+        identity = x
+        C_out = self.bn1_scale.shape[0]
+        K1 = self.w1_shuffled.numel() // C_out if self.w1_shuffled.dim() == 1 else self.w1_shuffled.shape[1]
+
+        # Conv1 -> BN1 -> ReLU (fp32 intermediates)
+        out = self._conv_gemm(x, self.w1_shuffled, self.gemm1, C_out, K1,
+                              stride=self.stride)
+        out = out.float()  # CRITICAL: fp32 before BN
+        out = out * self.bn1_scale.view(1, -1, 1, 1) + self.bn1_shift.view(1, -1, 1, 1)
+        out = torch.relu(out)
+
+        # Conv2 -> BN2 (fp32 intermediates)
+        K2 = self.w2_shuffled.numel() // C_out if self.w2_shuffled.dim() == 1 else self.w2_shuffled.shape[1]
+        out = self._conv_gemm(out.half(), self.w2_shuffled, self.gemm2, C_out, K2)
+        out = out.float()  # CRITICAL: fp32 before BN
+        out = out * self.bn2_scale.view(1, -1, 1, 1) + self.bn2_shift.view(1, -1, 1, 1)
+
+        # Residual add + ReLU in fp32
+        out = out + identity.float()
+        out = torch.relu(out)
+        return out.half()  # single fp16 truncation at the end
+```
 
 ## Summary
 

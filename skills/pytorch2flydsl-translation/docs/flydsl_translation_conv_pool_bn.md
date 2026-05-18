@@ -384,16 +384,107 @@ their default mode (training). Check the source kernel: if it does not call
 
 ## Composing Multiple Ops (ResNet Pattern)
 
-For models like ResNet with `Conv2d + BatchNorm + ReLU + Conv2d + BatchNorm + skip + ReLU`:
+**CRITICAL: Multi-layer conv+BN networks MUST avoid fp16 truncation between layers.**
+The pre-built `compile_preshuffle_gemm_a8` truncates fp32 MFMA accumulators to
+fp16 output. When this fp16 output feeds into BN scale/shift, the truncation
+error is amplified. After two Conv->BN stages plus a residual add, the compounded
+error exceeds the correctness threshold (atol=0.01). This is a hardware-level
+precision issue — even a perfect translation will FAIL correctness checks.
 
-1. **Each Conv2d** gets its own preshuffle GEMM (compiled once in `__init__`)
-2. **Each BatchNorm** uses pre-computed scale/shift from its running stats
-3. **ReLU** should be applied via a separate `@flyc.kernel` (or fused into the BN kernel as `bn_relu_kernel`)
-4. **Residual add + ReLU** as a final element-wise `@flyc.kernel`
+### Required: fp32-Output GEMM for Conv Layers
 
-When the pattern is Conv+BN+ReLU, the preferred approach is:
-- Use GEMM for Conv, then a fused BN+ReLU `@flyc.kernel` that applies `max(0, x * scale + shift)`
-- This keeps the GEMM clean and handles bias/activation in a single element-wise kernel
+For multi-layer conv+BN networks, do NOT use `compile_preshuffle_gemm_a8` for
+the convolution GEMM. Instead, write a custom `@flyc.kernel` GEMM that keeps
+the fp32 MFMA accumulator output without truncating to fp16. This eliminates
+the precision loss at the source.
+
+Use `rocdl.MFMA.mfma_f32_16x16x16f16` — it takes fp16 inputs and produces
+fp32 accumulators. Write the fp32 result directly to global memory. The
+subsequent BN and ReLU operate on fp32 data natively.
+
+**Pipeline for each Conv->BN->ReLU stage:**
+1. im2col via `F.unfold` (same as before)
+2. Custom CuTe GEMM: fp16 input, **fp32 output** (no truncation)
+3. BN scale/shift in fp32 (pre-computed in `__init__`)
+4. ReLU in fp32
+5. Feed fp32 result to next stage (or `.half()` only at final output)
+
+**Residual add**: both operands in fp32, then `.half()` once at the end.
+
+### Custom fp32-Output Conv GEMM Skeleton
+
+```python
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+from flydsl.expr import arith, vector, gpu
+from flydsl.expr.typing import T
+
+TILE_M, TILE_N, TILE_K = 64, 64, 16
+BLOCK_DIM = 256
+
+@flyc.kernel
+def conv_gemm_fp32_out(
+    A: fx.Tensor,       # im2col patches (fp16), flattened [M*K]
+    B: fx.Tensor,       # conv weights (fp16), flattened [N*K]
+    C: fx.Tensor,       # output (fp32), flattened [M*N]
+    M: fx.Constexpr[int],
+    N: fx.Constexpr[int],
+    K: fx.Constexpr[int],
+    tile_m: fx.Constexpr[int],
+    tile_n: fx.Constexpr[int],
+    tile_k: fx.Constexpr[int],
+    block_dim: fx.Constexpr[int],
+):
+    # Build MFMA atom: fp16 in, fp32 accumulate (16x16x16 tile)
+    mma_atom = fx.make_mma_atom(
+        fx.MFMA_F32_16x16x16_F16,  # rocdl.MFMA instruction
+        T.f16, T.f16, T.f32        # A type, B type, C/accumulator type
+    )
+    tiled_mma = fx.make_tiled_mma(mma_atom, tile_m, tile_n, tile_k)
+
+    # Partition A [M, K] and B [K, N] tiles, accumulate into C [M, N] in fp32
+    # Use fx.gemm(...) with tiled_mma for the K-loop
+    # Store fp32 accumulators directly to C (NO arith.trunc_f to fp16)
+    ...
+```
+
+The key difference from `compile_preshuffle_gemm_a8`: the output tensor `C` is
+`dtype=torch.float32` and the kernel writes fp32 values directly — no
+`arith.trunc_f(fp32_val, T.f16)` at the end.
+
+### Init-Only Pattern
+
+For models with multiple Conv2d and BatchNorm2d layers, create the PyTorch
+module temporarily to get correctly-initialized weights, extract the parameters,
+then delete the module. The `forward()` method must contain **zero** calls to
+`nn.Conv2d`, `nn.BatchNorm2d`, `F.conv2d`, or `F.batch_norm`.
+
+### Forward Pattern
+
+```python
+def forward(self, x):
+    identity = x
+
+    # Conv1: im2col + custom fp32-output GEMM
+    patches = F.unfold(x, kernel_size=3, stride=self.stride, padding=1)
+    patches_2d = patches.transpose(1, 2).reshape(B * L, K).half().contiguous()
+    out = torch.empty(M, C_out, device=x.device, dtype=torch.float32)  # fp32 output!
+    self.conv_gemm_fp32(out.view(-1), patches_2d.view(-1), self.w1.view(-1),
+                        M, C_out, K, ...)
+    out = out.reshape(B, H_out, W_out, C_out).permute(0, 3, 1, 2)
+
+    # BN1 + ReLU in fp32 (no cast needed — GEMM output is already fp32)
+    out = out * self.bn1_scale.view(1, -1, 1, 1) + self.bn1_shift.view(1, -1, 1, 1)
+    out = torch.relu(out)
+
+    # Conv2: same pattern, fp32 output
+    ...
+
+    # Residual add + ReLU in fp32
+    out = out + identity.float()
+    out = torch.relu(out)
+    return out.half()  # single fp16 truncation at the end
+```
 
 ## Summary
 

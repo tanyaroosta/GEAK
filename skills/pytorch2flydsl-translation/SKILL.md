@@ -5,50 +5,82 @@ description: Use when translating PyTorch GPU kernels to FlyDSL. Provides API re
 
 # PyTorch to FlyDSL Translation Skill
 
-This skill provides knowledge and strategy for translating PyTorch GPU kernels to FlyDSL, a domain-specific language for AMD GPU kernel programming.
+Translate PyTorch GPU kernels to FlyDSL for AMD GPUs. Your goal: **maximize performance by using FlyDSL primitives wherever they outperform PyTorch**, while keeping the code correct.
 
-## Weight Extraction Pattern (CRITICAL — do this first)
+## Core Principle
 
-Every model with `nn.Linear` or `nn.Conv2d` requires weight extraction in `build_model()`:
+FlyDSL primitives beat PyTorch when they avoid overhead (kernel launch, memory allocation) or fuse operations. Use FlyDSL for:
+- **Weight matmuls** — preshuffle GEMM avoids cuBLAS dispatch and enables data-layout optimization
+- **Softmax, LayerNorm, RMSNorm** — pre-built FlyDSL modules are faster than PyTorch
+- **Element-wise + fused ops** — custom `@flyc.kernel` avoids multiple kernel launches
+- **Flash attention** — fused SDPA kernel is 5-10x faster than decomposed
 
-1. Extract `weight.data` and `bias.data` from each PyTorch module
-2. Preshuffle weight matrices: `W_ps = shuffle_weight(W.contiguous(), layout=(16, 16))`
-3. Store preshuffled weights as instance attributes (e.g. `self.W_ps`)
-4. Delete the original PyTorch module (`del self.linear1`)
-5. In `forward()`, use FlyDSL GEMM with the preshuffled weights — never call the original module
+Keep PyTorch for operations where FlyDSL has no advantage or no primitive:
+- **Batched activation×activation matmul** (`torch.bmm`) — FlyDSL has no batched GEMM; `torch.bmm` dispatches a single rocBLAS strided batched call, which is efficient
+- **Structural ops** — reshaping, indexing, tensor creation, type casting
 
-This is the #1 most important structural pattern. Without it, the agent falls back to `F.linear` or `nn.Linear(...)` in `forward()`.
+## Available FlyDSL Primitives
 
-## Translation Strategy (in order of preference)
+### Weight Matmul: preshuffle GEMM
 
-- **GEMM / Linear**: Extract weight from `nn.Linear` in `build_model()`, preshuffle with `shuffle_weight()`,
-  then use `compile_preshuffle_gemm_a8()` from `kernels.preshuffle_gemm`.
-  All tensor args must be `.view(-1)`. Scales: `torch.empty(0, device=dev, dtype=torch.float32)` for fp16.
-- **Attention / SDPA**: ALWAYS use `build_flash_attn_func_module()` from `kernels.flash_attn_func`
-  when head_dim>=64, head_dim%32==0, seq_len%128==0. NEVER decompose attention into separate
-  GEMM+softmax+GEMM calls when flash attention fits — decomposed is 5-10x slower.
-  NEVER use Python for-loops over batch*heads to call GEMM one at a time.
-  Builder: `build_flash_attn_func_module(num_heads=H, head_dim=D, causal=True, dtype_str="f16")`.
-  Launcher: `fn(Q.view(-1), K.view(-1), V.view(-1), O.view(-1), batch_size, seq_len, stream=stream)`.
-  Note: num_heads is baked in at build time, NOT passed at launch time.
-- **Softmax**: `build_softmax_module(M, N, dtype_str)` — call as `fn(input, output, M, stream=stream)`
-- **LayerNorm**: `build_layernorm_module(M, N, dtype_str)` — call as `fn(input, gamma, beta, output, M, stream=stream)`
-- **RMSNorm**: `build_rmsnorm_module(M, N, dtype_str)` — call as `fn(input, gamma, output, M, stream=stream)`
-- **Element-wise ops** (relu, sigmoid, tanh, clamp, etc.): Write custom `@flyc.kernel` with layout algebra
-- **Reductions** (sum, mean): Manual block reduction with wave shuffle
-- **Conv2d**: Use im2col (`F.unfold`) + `compile_preshuffle_gemm_a8`. No PyTorch fallback.
-- **BatchNorm2d**: Write custom `@flyc.kernel` computing mean/var in fp32. No PyTorch fallback.
-- **MaxPool2d**: Write custom `@flyc.kernel` with index tracking. No PyTorch fallback.
+For any `nn.Linear`, `F.linear`, or `x @ weight` where one operand is a fixed weight:
 
-**ZERO PyTorch compute ops allowed in `forward()`.** The only acceptable PyTorch calls are
-structural: tensor creation, reshaping, type casting, indexing, and `F.unfold`/`F.pad` for data layout.
-Everything else MUST use FlyDSL (`@flyc.kernel`, pre-built modules, or `compile_preshuffle_gemm_a8`).
+1. Extract weight in `build_model()` / `__init__()`
+2. Preshuffle: `W_ps = shuffle_weight(W.contiguous(), layout=(16, 16))`
+3. Compile: `compile_preshuffle_gemm_a8(M=0, N=out, K=inp, tile_m=64, tile_n=128, tile_k=128, in_dtype="fp16", out_dtype="fp16", lds_stage=2)`
+4. In forward: `fn(out.view(-1), x.view(-1), W_ps.view(-1), empty_scale, empty_scale, M, N, stream=stream)`
 
-## MANDATORY: Pre-Submission Self-Review
+Scales for fp16: `torch.empty(0, device=dev, dtype=torch.float32)`. All tensor args must be `.view(-1)`.
 
-**Before submitting, use the `flydsl-translation-self-review` skill.** It contains the
-full banned-op-to-replacement table and a step-by-step review procedure. Do NOT submit
-until you have completed that review.
+### Attention / SDPA
+
+**First choice: flash attention** — when head_dim ≤ 256, head_dim ≥ 64, head_dim % 32 == 0, seq_len % 128 == 0:
+```python
+fn = build_flash_attn_func_module(num_heads=H, head_dim=D, causal=True, dtype_str="f16")
+fn(Q.view(-1), K.view(-1), V.view(-1), O.view(-1), batch_size, seq_len, stream=stream)
+```
+Layout: BSHD (batch, seq, heads, head_dim). num_heads baked in at build time.
+
+**Fallback: torch.bmm + FlyDSL softmax** — when flash attention can't be used (e.g., head_dim > 256 overflows LDS):
+```python
+scores = torch.bmm(Q_r, K_r.transpose(1, 2)) * scale
+softmax_fn(scores_2d, attn_2d, BH * S, stream=stream)
+out = torch.bmm(attn, V_r)
+```
+This is correct and fast. Do NOT try per-head GEMM loops — they are 10-50x slower.
+
+### Pre-built Modules
+
+| Op | Builder | Call signature |
+|---|---|---|
+| Softmax | `build_softmax_module(M, N, dtype_str)` | `fn(input, output, M, stream=stream)` |
+| LayerNorm | `build_layernorm_module(M, N, dtype_str)` | `fn(input, gamma, beta, output, M, stream=stream)` |
+| RMSNorm | `build_rmsnorm_module(M, N, dtype_str)` | `fn(input, gamma, output, M, stream=stream)` |
+
+### Custom Kernels: @flyc.kernel
+
+For element-wise ops (relu, sigmoid, tanh, gelu, silu, clamp, add, mul, etc.) and reductions (sum, mean), write custom FlyDSL kernels. These avoid separate PyTorch kernel launches and can fuse multiple ops.
+
+Pattern: use layout algebra with BLOCK_DIM=256, VEC_WIDTH=8 for vectorized element-wise ops. See docs for full template.
+
+**Fuse when possible**: if the model does `relu(x + bias)`, write one kernel that does both add and relu, not two separate kernels.
+
+### Conv2d, BatchNorm2d, MaxPool2d
+
+These require more involved translations:
+- **Conv2d** → im2col via `F.unfold` (acceptable as data layout) + preshuffle GEMM
+- **BatchNorm2d** → custom `@flyc.kernel` computing mean/var in fp32
+- **MaxPool2d** → custom `@flyc.kernel` with sliding window
+
+These are worth translating — they avoid PyTorch's kernel launch overhead and enable fusion with adjacent ops.
+
+## Performance Tips
+
+- **Fuse adjacent element-wise ops** into a single `@flyc.kernel` instead of separate kernels
+- **Preshuffle weights in build_model()**, not in forward() — amortize the cost
+- **Use FlyDSL softmax** even when using `torch.bmm` for matmuls — it's faster than `F.softmax`
+- **Avoid Python for-loops** over batch or head dimensions calling kernels — restructure as batched operations
+- **Tile sizes**: tile_m=64, tile_n=128, tile_k=128 is a solid default for preshuffle GEMM. For small dimensions (< 128), reduce the corresponding tile size to match.
 
 ## Reference Documentation
 
@@ -59,5 +91,4 @@ The `docs/` subdirectory contains detailed API references and translation guides
 - `flydsl_translation_gemm.md` — GEMM/Linear translation with preshuffle_gemm
 - `flydsl_translation_attention.md` — Attention/SDPA translation with flash_attn
 - `flydsl_translation_reductions.md` — Reduction ops (sum, mean, softmax, layernorm)
-- `flydsl_translation_self_review.md` — **MANDATORY** pre-submission checklist: banned ops, replacements, self-review procedure
 - `flydsl_translation_performance.md` — Performance anti-patterns and optimization checklist

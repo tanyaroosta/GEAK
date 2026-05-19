@@ -41,15 +41,15 @@ These are structural operations, not compute. Do NOT replace them:
 - **Constants**: `torch.finfo`, `torch.iinfo`
 - **Module init only**: `nn.Linear`, `nn.Conv2d`, `nn.BatchNorm2d` created in `__init__`/`build_model()` for weight extraction — never called in `forward()`
 
-## Known Exceptions (keep as PyTorch)
+## No Exceptions
 
-These ops have NO FlyDSL equivalent. Using PyTorch is acceptable:
+There are NO acceptable PyTorch compute ops in `forward()`. Every op must use FlyDSL:
 
-- `nn.Conv2d` / `F.conv2d` — no FlyDSL convolution kernel exists. Use im2col + GEMM if possible, otherwise keep.
-- `nn.MaxPool2d` / `F.max_pool2d` — no FlyDSL pooling kernel.
-- `nn.BatchNorm2d` / `F.batch_norm` — no pre-built FlyDSL BN. Write a custom `@flyc.kernel` if you can; otherwise keep.
-- `torch.bmm` — no batched GEMM in FlyDSL. Acceptable when flash attention doesn't fit (non-standard attention, ReLU attention).
-- `nn.Conv3d`, `nn.AvgPool2d` — no FlyDSL equivalent.
+- `nn.Conv2d` / `F.conv2d` → use im2col (`F.unfold`) + `compile_preshuffle_gemm_a8`
+- `nn.MaxPool2d` / `F.max_pool2d` → write custom `@flyc.kernel` with index tracking
+- `nn.BatchNorm2d` / `F.batch_norm` → write custom `@flyc.kernel` computing mean/var in fp32
+- `torch.bmm` → use `compile_preshuffle_gemm_a8` (preshuffle one operand) or `build_flash_attn_func_module`
+- `nn.Conv3d`, `nn.AvgPool2d` → write custom `@flyc.kernel`
 
 ## Self-Review Procedure
 

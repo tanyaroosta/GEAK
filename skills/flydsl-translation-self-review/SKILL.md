@@ -44,12 +44,14 @@ These are structural operations, not compute. Do NOT replace them:
 - **Context**: `torch.no_grad()`, `torch.inference_mode()`
 - **Module init only**: `nn.Linear`, `nn.Conv2d`, `nn.BatchNorm2d` created in `__init__`/`build_model()` for weight extraction — never called in `forward()`
 
-## Known Exceptions (keep as PyTorch)
+## No Exceptions
 
-- `F.conv2d` — ONLY if im2col+GEMM doesn't fit (depthwise, groups>1). Prefer im2col.
-- `F.max_pool2d` — no FlyDSL equivalent, acceptable.
-- `F.batch_norm` — ONLY if training-mode running stats are required. Prefer custom `@flyc.kernel`.
-- `torch.bmm` — ONLY when flash attention doesn't fit (non-standard attention like ReLU attention).
+There are NO acceptable PyTorch compute ops in `forward()`. Every compute op must use FlyDSL:
+
+- `F.conv2d` → use im2col (`F.unfold`) + `compile_preshuffle_gemm_a8`
+- `F.max_pool2d` → write custom `@flyc.kernel` with index tracking
+- `F.batch_norm` → write custom `@flyc.kernel` computing mean/var in fp32
+- `torch.bmm` → use `compile_preshuffle_gemm_a8` (preshuffle one operand) or `build_flash_attn_func_module`
 
 ## Self-Review Procedure (DO THIS NOW)
 

@@ -36,16 +36,13 @@ This is the #1 most important structural pattern. Without it, the agent falls ba
 - **RMSNorm**: `build_rmsnorm_module(M, N, dtype_str)` — call as `fn(input, gamma, output, M, stream=stream)`
 - **Element-wise ops** (relu, sigmoid, tanh, clamp, etc.): Write custom `@flyc.kernel` with layout algebra
 - **Reductions** (sum, mean): Manual block reduction with wave shuffle
-- **Conv2d**: Prefer im2col (`F.unfold`) + `compile_preshuffle_gemm_a8`. Fall back to `F.conv2d` ONLY if kernel shape doesn't fit GEMM (e.g. depthwise, groups>1).
-- **BatchNorm2d**: Prefer custom `@flyc.kernel` computing mean/var in fp32. Fall back to `F.batch_norm` ONLY if training-mode running stats are required.
-- **MaxPool2d**: `F.max_pool2d` is acceptable (complex index logic, no FlyDSL equivalent).
+- **Conv2d**: Use im2col (`F.unfold`) + `compile_preshuffle_gemm_a8`. No PyTorch fallback.
+- **BatchNorm2d**: Write custom `@flyc.kernel` computing mean/var in fp32. No PyTorch fallback.
+- **MaxPool2d**: Write custom `@flyc.kernel` with index tracking. No PyTorch fallback.
 
-CRITICAL: Do NOT use any of these in `forward()`:
-`torch.matmul`, `torch.mm`, `torch.bmm`, `torch.addmm`, `F.linear`, `nn.Linear(...)`,
-`F.scaled_dot_product_attention`, `F.relu`, `F.softmax`, `F.layer_norm`,
-`torch.sigmoid`, `torch.tanh`, `torch.exp`, `torch.sqrt`, `torch.sum`, `torch.mean`.
-ALL of these have FlyDSL replacements. See `flydsl_translation_self_review.md` for the complete
-banned-op-to-replacement table (19 entries with exact FlyDSL equivalents).
+**ZERO PyTorch compute ops allowed in `forward()`.** The only acceptable PyTorch calls are
+structural: tensor creation, reshaping, type casting, indexing, and `F.unfold`/`F.pad` for data layout.
+Everything else MUST use FlyDSL (`@flyc.kernel`, pre-built modules, or `compile_preshuffle_gemm_a8`).
 
 ## MANDATORY: Pre-Submission Self-Review
 

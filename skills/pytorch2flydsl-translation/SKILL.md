@@ -49,13 +49,9 @@ banned-op-to-replacement table (19 entries with exact FlyDSL equivalents).
 
 ## MANDATORY: Pre-Submission Self-Review
 
-**Before submitting your translation, you MUST follow the self-review procedure in
-`flydsl_translation_self_review.md`.** Read every line of `forward()` and check each
-`torch.*`/`F.*`/`nn.*` call against the banned ops table. Replace every banned op
-with its FlyDSL equivalent. Do NOT submit until you have completed this review.
-
-This is not optional. Submitting code with banned ops wastes translation rounds and
-produces slow fallback-heavy kernels.
+**Before submitting, use the `flydsl-translation-self-review` skill.** It contains the
+full banned-op-to-replacement table and a step-by-step review procedure. Do NOT submit
+until you have completed that review.
 
 ## Reference Documentation
 

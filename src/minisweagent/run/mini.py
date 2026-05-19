@@ -460,6 +460,7 @@ def main(
         model_factory=lambda: get_model(model_name, config.get("model", {})),
         console=console,
         target_language=_target_language,
+        user_task=task_content,
     )
     logger.debug("Preprocess kwargs: %s", _preprocess_kwargs)
 

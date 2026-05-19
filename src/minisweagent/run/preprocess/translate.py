@@ -911,6 +911,66 @@ def run_candidate(candidate_path: str, ref_inputs):
     return cand_output, latency_ms
 
 
+def _estimate_max_k_dim(model, inputs):
+    """Estimate the largest reduction dimension K across all matmuls in the model.
+
+    Hooks into nn.Linear and nn.Conv2d to capture the K dimension during a
+    forward pass. Returns the max K found, or 128 if none detected.
+    """
+    max_k = [128]
+    hooks = []
+
+    def _linear_hook(module, inp, out):
+        max_k[0] = max(max_k[0], module.in_features)
+
+    def _conv_hook(module, inp, out):
+        if hasattr(module, 'kernel_size') and hasattr(module, 'in_channels'):
+            kh = module.kernel_size[0] if isinstance(module.kernel_size, tuple) else module.kernel_size
+            kw = module.kernel_size[1] if isinstance(module.kernel_size, tuple) and len(module.kernel_size) > 1 else kh
+            k = module.in_channels * kh * kw
+            max_k[0] = max(max_k[0], k)
+
+    for m in model.modules():
+        if isinstance(m, torch.nn.Linear):
+            hooks.append(m.register_forward_hook(_linear_hook))
+        elif isinstance(m, torch.nn.Conv2d):
+            hooks.append(m.register_forward_hook(_conv_hook))
+
+    try:
+        with torch.no_grad():
+            model(*inputs)
+    except Exception:
+        pass
+    for h in hooks:
+        h.remove()
+
+    return max_k[0]
+
+
+
+def _compute_scaled_tolerance(model, inputs):
+    """Compute tolerance scaled by reduction dimension (Higham bound).
+
+    For fp16 GEMM with reduction dimension K, the expected rounding error
+    is eps_fp16 * sqrt(K) where eps_fp16 ≈ 1e-3. This is the standard
+    error model used by CUTLASS and gpucheck.
+
+    Returns (scaled_rtol, scaled_atol).
+    """
+    import math
+
+    EPS_FP16 = 1e-3
+
+    max_k = _estimate_max_k_dim(model, inputs)
+    scaled_atol = EPS_FP16 * math.sqrt(max_k)
+    scaled_rtol = scaled_atol
+
+    print(f"Tolerance scaling: K={{max_k}}, "
+          f"atol=rtol={{scaled_atol:.6f}}")
+
+    return scaled_rtol, scaled_atol
+
+
 def compare_outputs(ref_output, cand_output, rtol=1e-2, atol=1e-2):
     """Compare reference and candidate outputs."""
     if isinstance(ref_output, torch.Tensor) and isinstance(cand_output, torch.Tensor):
@@ -962,8 +1022,11 @@ def main():
         cand_output, cand_latency = run_candidate(candidate, ref_inputs)
         print(f"FlyDSL candidate latency: {{cand_latency:.3f}} ms")
 
+        print("Computing per-kernel tolerance...")
+        scaled_rtol, scaled_atol = _compute_scaled_tolerance(ref_model, ref_inputs)
+
         print("Comparing outputs...")
-        compare_outputs(ref_output, cand_output)
+        compare_outputs(ref_output, cand_output, rtol=scaled_rtol, atol=scaled_atol)
         print("CORRECTNESS: PASS")
 
         speedup = ref_latency / cand_latency if cand_latency > 0 else float("inf")

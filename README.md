@@ -67,23 +67,24 @@ export AMD_LLM_API_KEY="YOUR_KEY"
 
 ### Usage
 
-#### Basic (single-agent) GPU kernel optimization
+#### Basic GPU kernel optimization
 
 ```bash
 # Typical kernel optimization using natural language input
 geak -t "Optimize the kernel from /path/to/aiter, specifically aiter/ops/triton/topk.py. Use the harness at /path/to/test_topk_harness.py. Use four GPUs with IDs 0-3 simultaneously."
 
-# Typical kernel optimization (single agent)
+# Typical kernel optimization
 geak --kernel-url /path/to/kernel/file \
   --repo /path/to/kernel/repo \
   --task "Optimize the block_reduce kernel"
 ```
 
-#### Parallel optimization (multiple agents)
+#### Unified parallel optimization
 
-- Each agent works in an isolated git workspace
-- Patches and test results are saved separately
-- After all runs finish, GEAK automatically selects the best patch based on the specified metric
+- GEAK preprocesses the target once, then runs a shared optimization loop
+- Each worker runs in an isolated git workspace
+- Patches and test results are saved separately per round
+- After each round, GEAK verifies the best candidate and carries the best patch forward
 
 ```bash
 geak --repo /path/to/kernel/repo \
@@ -93,12 +94,15 @@ geak --repo /path/to/kernel/repo \
   --gpu-ids 0,1,2,3
 ```
 
+By default, GEAK uses `mixed` pipeline mode: part fixed best-of-N search, part planner-generated strategy search. You can choose the dispatch style explicitly with `--pipeline-mode fixed`, `--pipeline-mode planned`, or `--pipeline-mode mixed`.
+
 **Notes:**
 
 - `--repo`: required; the target repository path
 - `--kernel-url`: required; path to the target kernel file (local path or URL)
 - `--num-parallel`: number of optimization agents
 - `--gpu-ids`: comma-separated GPU IDs for agents
+- `--pipeline-mode`: optimization dispatch mode. `fixed` repeats the same task across workers, `planned` asks the planner for diverse strategies, and `mixed` combines both.
 - `--apply-best-patch` / `--no-apply-best-patch` (default: on): after the run completes
   *without raising*, apply the winning patch to `--repo` on the current branch and commit
   it with a message pointing at `final_report.json`. Requires a clean working tree on
@@ -123,9 +127,9 @@ geak --repo /path/to/kernel/repo \
   the safest mode is one `geak` invocation at a time.
 - **Budget semantics.** `--mode quick` and `--mode full` are **absolute wall-clock caps**
   of 60 min and 120 min respectively. The hard-kill watchdog `os._exit(124)`s at
-  `started_at + total_s` exactly — this anchor enforces the cap. Internally the
-  cooperative budget reserves ~60 s for finalize headroom; this is invisible to the
-  user and is not load-bearing for the cap promise.
+  `started_at + total_s` exactly — this anchor enforces the cap. Internally, the
+  cooperative budget reserves finalize and kill-buffer headroom; this is invisible to
+  the user and is not load-bearing for the cap promise.
 - **Operator log surface.** Every cooperative exit logs `[geak --cleanup] starting` and
   `[geak --cleanup] completed: <status>`. If the completed line is missing, cleanup was
   interrupted mid-flight (Ctrl-C during cleanup, or a rare race with hard-kill).
@@ -185,10 +189,10 @@ For more options and examples, see **[Quick start](docs/quick_start.md)**.
 
 `geak` loads configuration in layers:
 
-1. base config: `src/minisweagent/config/geak.yaml`
-2. template: `src/minisweagent/config/mini_kernel_strategy_list.yaml` (default)
-3. user override: `--config xxx.yaml`
-4. CLI override: CLI args (final override)
+1. strategy template: `src/minisweagent/config/mini_kernel_strategy_list.yaml`
+2. run config: `src/minisweagent/config/geak.yaml`, or the file passed with `--config`
+3. environment overrides for supported options, such as `GEAK_PIPELINE_MODE`
+4. CLI overrides, such as `--pipeline-mode`, `--mode`, `--gpu-ids`, and `--num-parallel`
 
 For more options and examples, see [Configuration](docs/configuration.md).
 
@@ -204,12 +208,18 @@ Typical structure (parallel run):
 
 ```bash
 optimization_logs/<kernel>_<timestamp>/
-├── results/round_1/<kernel>-<strategy_0>/
+├── CODEBASE_CONTEXT.md
+├── COMMANDMENT.md
+├── baseline_metrics.json
+├── profile.json
+├── tasks/round_1/
+│   ├── 05_fixed-canonical.md
+│   └── 10_planned-strategy.md
+├── results/round_1/<worker>/
 │   ├── patch_0.patch
 │   ├── patch_0_test.txt
 │   └── task_0.log
-├── tasks/round_1/<kernel>-<strategy_1>/
-│   └── ...
+├── round_1_evaluation.json
 ├── final_report.json
 └── geak_agent.log
 ```
@@ -220,14 +230,14 @@ optimization_logs/<kernel>_<timestamp>/
 
 ---
 
-### Unit Test Discovery
+### Preprocess and Harness Setup
 
 If `--test-command` is not provided, GEAK will:
 
 - Discover existing tests, or
-- Create a validated harness via UnitTestAgent
+- Create and verify a harness for the target kernel
 
-The resulting test command is fixed for the entire run, ensuring consistent evaluation.
+The resulting `COMMANDMENT.md` is fixed for the optimization run, ensuring consistent correctness and benchmark evaluation.
 
 ---
 
@@ -249,17 +259,18 @@ Run multiple agents with:
 
 - Isolated git worktrees per agent
 - Optional GPU pinning via `--gpu-ids`
-- Improves exploration and reduces LLM variance
+- `fixed`, `planned`, and `mixed` dispatch modes through one shared round loop
+- Improves exploration while keeping evaluation consistent across workers
 
 ---
 
 ### Best Patch Selection
 
-Automatically selects the best result across runs:
+Automatically selects the best result across rounds:
 
-- Reads all patch logs under `optimization_logs/`
-- Applies user-defined metric
-- Outputs `best_results.json`
+- Verifies candidate patches with the run's benchmark contract
+- Writes `round_N_evaluation.json` after each round
+- Outputs the best verified result in `final_report.json`
 
 ---
 

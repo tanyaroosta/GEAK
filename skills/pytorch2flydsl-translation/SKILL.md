@@ -19,30 +19,166 @@ Every model with `nn.Linear` or `nn.Conv2d` requires weight extraction in `build
 
 This is the #1 most important structural pattern. Without it, the agent falls back to `F.linear` or `nn.Linear(...)` in `forward()`.
 
-## Translation Strategy (in order of preference)
+## Translation Recipes
 
-- **GEMM / Linear**: Extract weight from `nn.Linear` in `build_model()`, preshuffle with `shuffle_weight()`,
-  then use `compile_preshuffle_gemm_a8()` from `kernels.preshuffle_gemm`.
-  All tensor args must be `.view(-1)`. Scales: `torch.empty(0, device=dev, dtype=torch.float32)` for fp16.
-- **Attention / SDPA**: ALWAYS use `build_flash_attn_func_module()` from `kernels.flash_attn_func`
-  when head_dim>=64, head_dim%32==0, seq_len%128==0. NEVER decompose attention into separate
-  GEMM+softmax+GEMM calls when flash attention fits — decomposed is 5-10x slower.
-  NEVER use Python for-loops over batch*heads to call GEMM one at a time.
-  Builder: `build_flash_attn_func_module(num_heads=H, head_dim=D, causal=True, dtype_str="f16")`.
-  Launcher: `fn(Q.view(-1), K.view(-1), V.view(-1), O.view(-1), batch_size, seq_len, stream=stream)`.
-  Note: num_heads is baked in at build time, NOT passed at launch time.
-- **Softmax**: `build_softmax_module(M, N, dtype_str)` — call as `fn(input, output, M, stream=stream)`
-- **LayerNorm**: `build_layernorm_module(M, N, dtype_str)` — call as `fn(input, gamma, beta, output, M, stream=stream)`
-- **RMSNorm**: `build_rmsnorm_module(M, N, dtype_str)` — call as `fn(input, gamma, output, M, stream=stream)`
-- **Element-wise ops** (relu, sigmoid, tanh, clamp, etc.): Write custom `@flyc.kernel` with layout algebra
-- **Reductions** (sum, mean): Manual block reduction with wave shuffle
-- **Conv2d**: Use im2col (`F.unfold`) + `compile_preshuffle_gemm_a8`. No PyTorch fallback.
-- **BatchNorm2d**: Write custom `@flyc.kernel` computing mean/var in fp32. No PyTorch fallback.
-- **MaxPool2d**: Write custom `@flyc.kernel` with index tracking. No PyTorch fallback.
+Use these exact patterns. Each recipe is a complete solution — follow it verbatim.
 
-**ZERO PyTorch compute ops allowed in `forward()`.** The only acceptable PyTorch calls are
-structural: tensor creation, reshaping, type casting, indexing, and `F.unfold`/`F.pad` for data layout.
-Everything else MUST use FlyDSL (`@flyc.kernel`, pre-built modules, or `compile_preshuffle_gemm_a8`).
+### Recipe 1: Weight Matmul (nn.Linear, F.linear, x @ weight)
+
+One operand is a **fixed weight**. Always use preshuffle GEMM.
+
+```python
+# In build_model() or __init__:
+from kernels.preshuffle_gemm import compile_preshuffle_gemm_a8
+from tests.utils import shuffle_weight
+
+W = original_module.weight.data.contiguous()    # (out_features, in_features)
+b = original_module.bias.data if original_module.bias is not None else None
+self.W_ps = shuffle_weight(W, layout=(16, 16))
+self.bias = b
+del self.original_module
+
+# Tile sizes: tile_m=64, tile_n=128, tile_k=128 works for most shapes.
+# For small N (<128): tile_n=64. For small K (<128): tile_k=64.
+self.gemm_fn = compile_preshuffle_gemm_a8(
+    M=0, N=out_features, K=in_features,
+    tile_m=64, tile_n=128, tile_k=128,
+    in_dtype="fp16", out_dtype="fp16", lds_stage=2,
+)
+
+# In forward():
+stream = torch.cuda.current_stream()
+empty_scale = torch.empty(0, device=x.device, dtype=torch.float32)
+x_flat = x.view(-1)  # all tensor args MUST be .view(-1)
+out = torch.empty(batch, out_features, device=x.device, dtype=torch.float16)
+self.gemm_fn(out.view(-1), x_flat, self.W_ps.view(-1),
+             empty_scale, empty_scale, batch, out_features, stream=stream)
+```
+
+### Recipe 2: Attention / SDPA — Decision Tree
+
+**Step 1: Check if flash attention fits.**
+
+Flash attention requires: head_dim ≥ 64, head_dim % 32 == 0, seq_len % 128 == 0.
+**LDS constraint**: head_dim must be ≤ 256 (head_dim=1024 needs 128KB K-tile, MI300X LDS = 64KB).
+
+If ALL constraints are met → use flash attention:
+
+```python
+# In __init__:
+from kernels.flash_attn_func import build_flash_attn_func_module
+
+self.flash_fn = build_flash_attn_func_module(
+    num_heads=H, head_dim=D, causal=True, dtype_str="f16")
+
+# In forward() — Q/K/V must be BSHD layout (batch, seq, heads, head_dim):
+O = torch.empty_like(Q)
+self.flash_fn(Q.view(-1), K.view(-1), V.view(-1), O.view(-1),
+              batch_size, seq_len, stream=stream)
+```
+
+**Step 2: If flash attention does NOT fit** (head_dim > 256 or constraints unmet):
+
+Use `torch.bmm` for the batched activation×activation matmuls + FlyDSL softmax.
+This is acceptable — FlyDSL has no batched GEMM primitive.
+
+```python
+from kernels.softmax_kernel import build_softmax_module
+
+# In __init__:
+BH = batch_size * num_heads
+self.softmax_fn = build_softmax_module(BH * S, S, dtype_str="f16")
+self.scale = 1.0 / math.sqrt(D)
+
+# In forward():
+Q_r = Q.reshape(BH, S, D)
+K_r = K.reshape(BH, S, D)
+V_r = V.reshape(BH, S, D)
+
+scores = torch.bmm(Q_r, K_r.transpose(1, 2)) * self.scale
+
+scores_2d = scores.reshape(BH * S, S)
+attn_2d = torch.empty_like(scores_2d)
+self.softmax_fn(scores_2d, attn_2d, BH * S, stream=stream)
+
+out = torch.bmm(attn_2d.reshape(BH, S, S), V_r)
+```
+
+**NEVER** use Python for-loops over batch×heads calling GEMM one-at-a-time. This is 10-50x slower.
+
+### Recipe 3: Softmax
+```python
+from kernels.softmax_kernel import build_softmax_module
+fn = build_softmax_module(M, N, dtype_str="f16")
+fn(input_2d, output_2d, M, stream=stream)
+```
+
+### Recipe 4: LayerNorm
+```python
+from kernels.layernorm_kernel import build_layernorm_module
+fn = build_layernorm_module(M, N, dtype_str="f16")
+fn(input, gamma, beta, output, M, stream=stream)
+```
+
+### Recipe 5: RMSNorm
+```python
+from kernels.rmsnorm_kernel import build_rmsnorm_module
+fn = build_rmsnorm_module(M, N, dtype_str="f16")
+fn(input, gamma, output, M, stream=stream)
+```
+
+### Recipe 6: Element-wise Ops (relu, sigmoid, tanh, gelu, etc.)
+
+Write a custom `@flyc.kernel`. Follow this template:
+
+```python
+@flyc.kernel
+def my_kernel(Input: fx.Tensor, Output: fx.Tensor,
+              block_dim: fx.Constexpr[int], vec_width: fx.Constexpr[int]):
+    bid = fx.block_idx.x
+    tid = fx.thread_idx.x
+    tile_elems = block_dim * vec_width
+    tI = fx.logical_divide(Input, fx.make_layout(tile_elems, 1))
+    tO = fx.logical_divide(Output, fx.make_layout(tile_elems, 1))
+    tI = fx.slice(tI, (None, bid))
+    tO = fx.slice(tO, (None, bid))
+    tI = fx.logical_divide(tI, fx.make_layout(vec_width, 1))
+    tO = fx.logical_divide(tO, fx.make_layout(vec_width, 1))
+    copy_bits = vec_width * 16
+    RegTy = fx.MemRefType.get(T.f16, fx.LayoutType.get(vec_width, 1), fx.AddressSpace.Register)
+    copyAtom = fx.make_copy_atom(fx.UniversalCopy(copy_bits), fx.Float16)
+    rI = fx.memref_alloca(RegTy, fx.make_layout(vec_width, 1))
+    rO = fx.memref_alloca(RegTy, fx.make_layout(vec_width, 1))
+    fx.copy_atom_call(copyAtom, fx.slice(tI, (None, tid)), rI)
+    vI = fx.memref_load_vec(rI)
+    # === YOUR OP HERE (e.g. relu): ===
+    zero = vector.broadcast(T.vec(vec_width, T.f16), arith.constant(0.0, type=T.f16))
+    vO = fx.arith.maximumf(vI, zero)
+    # =================================
+    fx.memref_store_vec(vO, rO)
+    fx.copy_atom_call(copyAtom, rO, fx.slice(tO, (None, tid)))
+```
+
+Use BLOCK_DIM=256, VEC_WIDTH=8. Grid: `((n + tile_elems - 1) // tile_elems, 1, 1)`.
+
+### Recipe 7: Conv2d → im2col + GEMM
+Use `F.unfold` for im2col, then preshuffle GEMM (Recipe 1). `F.unfold` is acceptable as data layout.
+
+### Recipe 8: BatchNorm2d → custom kernel
+Write `@flyc.kernel` computing channel mean/var in fp32, then normalize. Extract running_mean/var/weight/bias in `build_model()`.
+
+### Recipe 9: MaxPool2d → custom kernel
+Write `@flyc.kernel` with sliding window max. Track indices if needed.
+
+## What's Allowed vs. Banned in forward()
+
+**Goal: zero PyTorch compute ops.** Exception: `torch.bmm` for activation×activation batched matmul when no FlyDSL primitive exists (see Recipe 2, Step 2).
+
+**Always acceptable** (structural, not compute):
+`torch.empty`, `.view()`, `.reshape()`, `.transpose()`, `.permute()`, `.contiguous()`, `.to()`, `.half()`, `.float()`, `F.unfold`, `F.pad`, indexing, `torch.no_grad()`
+
+**Always banned** (use Recipes above):
+`nn.Linear(...)()`, `F.linear`, `torch.matmul`, `torch.mm`, `torch.addmm`, `F.softmax`, `F.relu`, `torch.sigmoid`, `F.scaled_dot_product_attention`, `F.conv2d`, `F.batch_norm`, `F.max_pool2d`
 
 ## MANDATORY: Pre-Submission Self-Review
 

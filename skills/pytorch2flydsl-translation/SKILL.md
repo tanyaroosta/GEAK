@@ -40,3 +40,4 @@ The `docs/` subdirectory contains detailed API references and translation guides
 - `flydsl_translation_attention.md` — Attention/SDPA translation with flash_attn
 - `flydsl_translation_reductions.md` — Reduction ops (sum, mean, softmax, layernorm)
 - `flydsl_translation_self_review.md` — Pre-submission checklist: banned ops, replacements, self-review procedure
+- `flydsl_translation_performance.md` — Pre-submission performance checklist: anti-patterns, fusion, tile sizes

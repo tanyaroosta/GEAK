@@ -287,9 +287,9 @@ _PYTORCH_TO_FLYDSL = TranslationPair(
     candidate_filename_fn=lambda stem: f"{stem}_flydsl.py",
     kb_base_files=["flydsl_translation_api_reference.md"],
     kb_translation_files=(
-        ["flydsl_translation_guide.md", "flydsl_translation_im2col_pad.md"]
+        ["flydsl_translation_guide.md", "flydsl_translation_self_review.md", "flydsl_translation_im2col_pad.md"]
         if _native_pure_mode
-        else ["flydsl_translation_guide.md"]
+        else ["flydsl_translation_guide.md", "flydsl_translation_self_review.md"]
     ),
     kb_category_files={
         "gemm": "flydsl_translation_gemm.md",

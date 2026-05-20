@@ -34,9 +34,11 @@ Usage (CLI):
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -683,6 +685,95 @@ def _run_task_agent(
                 logger.debug("Failed to remove temp file %s", f)
 
 
+# Common dict wrapper keys an LLM may emit around the task array.
+_TASK_ARRAY_WRAPPER_KEYS = ("tasks", "items", "results", "data", "summary")
+
+# Match the start of a JSON/Python-repr array of objects (used as a final-fallback anchor).
+_ARRAY_OF_OBJECTS_START = re.compile(r"\[\s*\{")
+
+
+def _try_extract_array(text: str) -> list | None:
+    """Try to coerce ``text`` into a list of dicts.
+
+    Accepts:
+      * Strict JSON arrays / objects (``json.loads``).
+      * Python ``repr()`` form (single-quoted keys, ``True``/``False``/``None``)
+        — this is the dominant failure mode when the inner ``submit`` tool's
+        ``summary`` argument was stringified by ``str()`` on a Python ``list``
+        before reaching the parser (see ``default.py`` and ``submit.py``).
+      * Common wrapper dicts like ``{"tasks": [...]}``.
+    """
+    text = text.strip()
+    if not text:
+        return None
+    v: Any
+    try:
+        v = json.loads(text)
+    except json.JSONDecodeError:
+        try:
+            v = ast.literal_eval(text)
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            return None
+    if isinstance(v, list):
+        return v
+    if isinstance(v, dict):
+        for key in _TASK_ARRAY_WRAPPER_KEYS:
+            inner = v.get(key)
+            if isinstance(inner, list):
+                return inner
+    return None
+
+
+def _extract_task_array(content: str) -> list:
+    """Robustly extract a list of task dicts from an LLM-produced string.
+
+    Tries, in order:
+      1. Whole content as JSON / Python-literal.
+      2. Right-trim trailing prose ending at ``]``/``}``.
+      3. Bracket-matched substring starting at the first ``[ {`` pattern.
+
+    Raises a single, well-formed ``ValueError`` on total failure so the
+    orchestrator can identify this as a non-retryable submission error
+    (see ``tools.py:tool_generate_tasks``).
+    """
+    direct = _try_extract_array(content)
+    if direct is not None:
+        return direct
+
+    # Right-strip until the last array/object close character, then retry.
+    for end in range(len(content), 0, -1):
+        candidate = content[:end].rstrip()
+        if candidate and candidate[-1] in "]}":
+            got = _try_extract_array(candidate)
+            if got is not None:
+                return got
+            break
+
+    # Final fallback: bracket-match the first top-level array.
+    m = _ARRAY_OF_OBJECTS_START.search(content)
+    if m:
+        depth = 0
+        start = m.start()
+        for i in range(start, len(content)):
+            c = content[i]
+            if c == "[":
+                depth += 1
+            elif c == "]":
+                depth -= 1
+                if depth == 0:
+                    got = _try_extract_array(content[start:i + 1])
+                    if got is not None:
+                        return got
+                    break
+
+    snippet = content[:160].replace("\n", " ")
+    raise ValueError(
+        "Could not parse task array from submit payload "
+        f"(len={len(content)}, head={snippet!r}). "
+        "Expected JSON array of task dicts (or Python-repr equivalent)."
+    )
+
+
 def _parse_llm_response(
     content: str,
     agent_class: type,
@@ -701,7 +792,7 @@ def _parse_llm_response(
             lines = lines[:-1]
         content = "\n".join(lines)
 
-    raw_tasks = json.loads(content)
+    raw_tasks = _extract_task_array(content)
     if not isinstance(raw_tasks, list):
         raise TypeError(f"Expected JSON array, got {type(raw_tasks).__name__}")
 

@@ -443,7 +443,12 @@ class DefaultAgent:
                 result = self.toolruntime.dispatch(tool_call=response["tools"]["function"])
                 self.has_finished(result)
             except ToolSubmitted as e:
-                raise Submitted(str(e))
+                payload = e.args[0] if e.args else ""
+                if isinstance(payload, (list, dict)):
+                    payload = json.dumps(payload, default=str)
+                elif not isinstance(payload, str):
+                    payload = str(payload)
+                raise Submitted(payload)
             # Handle tool results (sync state, etc.)
             tool_action = self._handle_tool_result(result)
             all_action["output"] += tool_action["output"]

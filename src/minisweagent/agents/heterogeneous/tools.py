@@ -136,6 +136,22 @@ def tool_generate_tasks(
                 gen_exc,
             )
             return json.dumps({"tasks": [], "convergence": True, "reason": str(gen_exc)})
+        # Unparseable / malformed submit payload — the inner agent did produce
+        # output, but it could not be turned into a task list. Retrying with
+        # the same prompt almost always yields the same malformed output (we
+        # observed up to 27 identical JSONDecodeError retries on one kernel).
+        # Treat this as convergence so the orchestrator does not loop the
+        # entire generate_tasks tool call until wall-clock budget is exhausted.
+        if isinstance(gen_exc, (json.JSONDecodeError, ValueError, TypeError, SyntaxError)):
+            logger.warning(
+                "Task generator produced unparseable output (round %d) — "
+                "treating as convergence to avoid retry loop: %s",
+                round_num,
+                gen_exc,
+            )
+            return json.dumps(
+                {"tasks": [], "convergence": True, "reason": f"unparseable submit payload: {gen_exc}"}
+            )
         raise
 
     emit_debug_log(

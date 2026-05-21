@@ -200,6 +200,104 @@ def _strip_frontmatter(content: str) -> str:
     return content
 
 
+_CONDENSED_KB_ENABLED = os.getenv("GEAK_CONDENSED_KB", "0") == "1"
+
+
+def _build_condensed_kb(categories: list[str]) -> str:
+    """Return a compact cheat sheet (~5K) instead of full docs (35-80K).
+
+    Contains: API signatures, key patterns, banned/allowed ops, and
+    category-specific quick-reference for detected patterns.
+    """
+    sections = [
+        "# FlyDSL Translation Quick Reference",
+        "",
+        "## Core API",
+        "```python",
+        "import flydsl.compiler as flyc",
+        "import flydsl.expr as fx",
+        "from flydsl.expr import arith, gpu, vector",
+        "```",
+        "",
+        "## Kernel Structure (3 layers)",
+        "- `@flyc.kernel`: GPU kernel function (layout algebra, copy atoms, arith ops)",
+        "- `@flyc.jit`: Host launcher (grid/block config, kernel.launch())",
+        "- `Model(nn.Module)`: Wrapper (allocate outputs, call launcher)",
+        "",
+        "## Pre-built Kernels",
+        "| Op | Module | Builder | Launcher signature |",
+        "|---|---|---|---|",
+        "| GEMM | `kernels.preshuffle_gemm` | `compile_preshuffle_gemm_a8(M=0,N,K,tile_m=64,tile_n=128,tile_k=128,in_dtype='fp16',out_dtype='fp16',lds_stage=2)` | `fn(out.view(-1), x.view(-1), W_ps.view(-1), scale, scale, M, N, stream=stream)` |",
+        "| Flash Attn | `kernels.flash_attn_func` | `build_flash_attn_func_module(num_heads=H, head_dim=D, causal=True, dtype_str='f16')` | `fn(Q.view(-1), K.view(-1), V.view(-1), O.view(-1), B, S, stream=stream)` |",
+        "| Softmax | `kernels.softmax_kernel` | `build_softmax_module(M, N, dtype_str='f16')` | `fn(input, output, M, stream=stream)` |",
+        "| LayerNorm | `kernels.layernorm_kernel` | `build_layernorm_module(M, N, dtype_str='f16')` | `fn(input, gamma, beta, output, M, stream=stream)` |",
+        "| RMSNorm | `kernels.rmsnorm_kernel` | `build_rmsnorm_module(M, N, dtype_str='f16')` | `fn(input, gamma, output, M, stream=stream)` |",
+        "",
+        "## Weight Extraction (CRITICAL — always do first)",
+        "In `build_model()` or `__init__`: extract weight.data, preshuffle with `shuffle_weight(W.contiguous(), layout=(16,16))` from `tests.utils`, store as attribute, delete original module.",
+        "All GEMM tensor args must be `.view(-1)`. Scales: `torch.empty(0, device=dev, dtype=torch.float32)` for fp16.",
+        "",
+        "## Element-wise Kernel Pattern",
+        "Use `@flyc.kernel` with: `fx.logical_divide` → `fx.slice(bid)` → `fx.logical_divide(vec_width)` → `fx.copy_atom_call` load → arith op → store. BLOCK_DIM=256, VEC_WIDTH=8.",
+        "",
+        "## Banned Ops (MUST replace with FlyDSL)",
+        "`torch.mm`, `torch.matmul`, `F.linear`, `nn.Linear()()`, `F.conv2d`, `F.batch_norm`, `F.max_pool2d`, `F.softmax`, `F.relu`, `F.scaled_dot_product_attention`, `torch.ops.aten.*` compute ops",
+        "",
+        "## Allowed Ops (structural only)",
+        "`torch.empty`, `.view()`, `.reshape()`, `.transpose()`, `.permute()`, `.contiguous()`, `.to()`, `.half()`, `F.unfold`, `F.pad`, indexing, `torch.no_grad()`",
+        "",
+        '## Exception: `torch.bmm`',
+        "Acceptable ONLY for activation x activation batched matmuls when flash attention cannot be used (head_dim>256 or constraints unmet). NOT for weight matmuls. Dispatches single rocBLAS strided batched GEMM.",
+        "",
+        "## Anti-Patterns",
+        "- NEVER use Python for-loops over batch/heads calling GEMM (10-50x slower)",
+        "- NEVER decompose attention into GEMM+softmax+GEMM when flash attention fits (5-10x slower)",
+        "- NEVER preshuffle weights in forward() (do it once in build_model)",
+        "- NEVER call nn.Linear in forward() (extract weights, use preshuffle GEMM)",
+    ]
+
+    if "gemm" in categories:
+        sections.extend([
+            "",
+            "## GEMM Details",
+            "- B-matrix MUST be preshuffled: `shuffle_weight(B.contiguous(), layout=(16, 16))`",
+            "- For fp32 inputs: cast to fp16 before GEMM",
+            "- Bias: use `epilogue='bias'` in compile_preshuffle_gemm_a8 when possible",
+            "- Batched weight GEMM: reshape (B,M,K) to (B*M,K), preshuffle GEMM, reshape back",
+        ])
+
+    if "attention" in categories:
+        sections.extend([
+            "",
+            "## Attention Decision Tree",
+            "Flash attention requires ALL: head_dim>=64, head_dim%32==0, head_dim<=256 (LDS limit), seq_len%128==0",
+            "- Constraints met → `build_flash_attn_func_module(num_heads=H, head_dim=D, causal=True, dtype_str='f16')`",
+            "- head_dim not %32 → pad Q/K/V to next multiple of 32, flash attn, slice back",
+            "- seq_len not %128 → pad along seq dim to next multiple of 128, flash attn, slice back",
+            "- head_dim>256 or constraints unmet → `torch.bmm` for Q@K^T and attn@V + FlyDSL softmax",
+            "- num_heads is baked in at build time, NOT passed at launch. Q/K/V layout: (B, S, H, D).",
+        ])
+
+    if "reductions" in categories:
+        sections.extend([
+            "",
+            "## Reductions",
+            "- Softmax/LayerNorm/RMSNorm: use pre-built modules (see table above)",
+            "- Manual sum/mean: @flyc.kernel with block reduction via wave shuffle, compute in fp32",
+        ])
+
+    if "conv_pool_bn" in categories:
+        sections.extend([
+            "",
+            "## Conv/Pool/BN",
+            "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
+            "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
+            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then scale=weight/sqrt(var+eps), shift=bias-mean*scale",
+        ])
+
+    return "\n".join(sections)
+
+
 def load_translation_kb(
     pair: TranslationPair,
     categories: list[str],
@@ -207,7 +305,10 @@ def load_translation_kb(
 ) -> str:
     """Load KB content for translation agent prompt injection.
 
-    Two content types are concatenated:
+    When ``GEAK_CONDENSED_KB=1``, returns a compact cheat sheet (~5K)
+    instead of the full docs (35-80K).
+
+    Otherwise loads full docs in two tiers:
 
     1. **FlyDSL reference** (API, patterns, kernels):
        - Default: from ``skills/pytorch2flydsl-translation/docs/``
@@ -217,6 +318,9 @@ def load_translation_kb(
        - Translation guide (PyTorch op mapping, structural patterns, pitfalls)
        - Category-specific guides (reductions, GEMM, attention)
     """
+    if _CONDENSED_KB_ENABLED:
+        return _build_condensed_kb(categories)
+
     kb_root = Path(__file__).resolve().parents[3] / "skills" / "pytorch2flydsl-translation" / "docs"
     native_pure_root = kb_root / "native-pure"
     native_root = kb_root / "native"

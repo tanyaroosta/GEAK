@@ -81,7 +81,7 @@ _CATEGORY_PATTERNS: dict[str, list[str]] = {
         r"torch\.matmul",
         r"torch\.mm\b",
         r"torch\.bmm\b",
-        r"@\s",
+        r"[)\w]\s*@\s*\w",
         r"F\.linear",
         r"nn\.Linear",
     ],

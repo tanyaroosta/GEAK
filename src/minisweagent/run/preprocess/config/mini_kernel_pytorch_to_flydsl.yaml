@@ -24,7 +24,6 @@ agent:
     6. Use the `save_and_test` tool to validate your translation after writing it.
     7. Every response must contain exactly one action.
     8. A correct translation with zero PyTorch compute fallbacks is ALWAYS the primary goal.
-    9. Load the `pytorch2flydsl-translation` skill for translation recipes and API patterns.
 
   instance_template: |
     ## Translation Task
@@ -38,10 +37,9 @@ agent:
     ## Workflow
 
     1. Read the source PyTorch kernel to understand its computation
-    2. Load the `pytorch2flydsl-translation` skill for translation recipes
-    3. Identify the computation pattern (element-wise, reduction, GEMM, attention, conv, composite)
-    4. Follow the matching recipe from the skill to write the FlyDSL translation
-    5. Write the translation to the specified output path
+    2. Identify the computation pattern (element-wise, reduction, GEMM, attention, conv, composite)
+    3. Use the FlyDSL Knowledge Base above to find the matching translation recipe
+    4. Write the FlyDSL translation to the specified output path
     6. Test it using the harness command provided
     7. If the test fails, read the error output and fix the translation
     8. Once the test passes, submit: `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`
@@ -55,7 +53,7 @@ agent:
 
   cost_limit: 0
   step_limit: 200
-  use_skills: true
+  use_skills: false
   tool_profile: translation
 
 model:

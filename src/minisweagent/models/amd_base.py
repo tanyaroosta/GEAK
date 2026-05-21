@@ -129,6 +129,28 @@ class AmdLlmModelBase:
             except (AttributeError, TypeError):
                 logger.debug("Usage information available but format unexpected")
                 cost = 0.0
+
+            cache_create = getattr(usage, "cache_creation_input_tokens", 0) or 0
+            cache_read = getattr(usage, "cache_read_input_tokens", 0) or 0
+            input_tokens = getattr(usage, "input_tokens", 0) or 0
+            output_tokens = getattr(usage, "output_tokens", 0) or 0
+            if cache_create or cache_read:
+                logger.info(
+                    "LLM usage [step %d]: input=%d output=%d cache_create=%d cache_read=%d (%.0f%% cached)",
+                    self.n_calls + 1,
+                    input_tokens,
+                    output_tokens,
+                    cache_create,
+                    cache_read,
+                    (cache_read / max(input_tokens + cache_read + cache_create, 1)) * 100,
+                )
+            else:
+                logger.info(
+                    "LLM usage [step %d]: input=%d output=%d (no cache info in response)",
+                    self.n_calls + 1,
+                    input_tokens,
+                    output_tokens,
+                )
         else:
             cost = 0.0
 

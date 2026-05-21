@@ -39,10 +39,15 @@ agent:
       CRITICAL: B-matrix must be preshuffled with `shuffle_weight(B.contiguous(), layout=(16, 16))` from `tests.utils`.
       All tensor args must be `.view(-1)`. Scales: `torch.empty(0, device=dev, dtype=torch.float32)` for fp16.
       For fp32 inputs: cast to fp16 before GEMM. FlyDSL preshuffle GEMM handles all GEMM ops.
-    - **Attention / SDPA**: ALWAYS use `build_flash_attn_func_module()` from `kernels.flash_attn_func`
-      when head_dim>=64, head_dim%32==0, seq_len%128==0. NEVER decompose attention into separate
-      GEMM+softmax+GEMM calls when flash attention fits — decomposed is 5-10x slower.
-      NEVER use Python for-loops over batch*heads to call GEMM one at a time.
+    - **Attention / SDPA**: Use `build_flash_attn_func_module()` from `kernels.flash_attn_func`
+      when head_dim<=256, head_dim>=64, head_dim%32==0, seq_len%128==0. LDS constraint: head_dim>256
+      exceeds MI300X 64KB LDS (head_dim=1024 needs 128KB K-tile), so flash attention CANNOT be used.
+      When flash attention fits: NEVER decompose into GEMM+softmax+GEMM — decomposed is 5-10x slower.
+      When flash attention does NOT fit (head_dim>256 or constraints unmet): use `torch.bmm` for the
+      batched activation×activation matmuls + FlyDSL `build_softmax_module` for softmax. This is
+      acceptable — FlyDSL has no batched GEMM primitive, and `torch.bmm` dispatches a single
+      `rocblas_gemm_strided_batched_ex` call which is efficient.
+      NEVER use Python for-loops over batch*heads to call GEMM one at a time — this is 10-50x slower.
       Builder: `build_flash_attn_func_module(num_heads=H, head_dim=D, causal=True, dtype_str="f16")`.
       Launcher: `fn(Q.view(-1), K.view(-1), V.view(-1), O.view(-1), batch_size, seq_len, stream=stream)`.
       Note: num_heads is baked in at build time, NOT passed at launch time.
@@ -53,7 +58,7 @@ agent:
     - **RMSNorm**: `build_rmsnorm_module(M, N, dtype_str)` — call as `fn(input, gamma, output, M, stream=stream)`
     - **Element-wise ops** (relu, sigmoid, tanh, clamp, etc.): Write custom @flyc.kernel with layout algebra
     - **Reductions** (sum, mean): Manual block reduction with wave shuffle
-    - **Batched matmul**: For standard softmax attention, use build_flash_attn_func_module. For standalone batched GEMMs where B-matrix is shared across batch, reshape (B, M, K) to (B*M, K), use compile_preshuffle_gemm_a8, then reshape back. When both operands vary per batch element (e.g., Q@K^T in non-softmax attention), reshape the batch into the M dimension: for (B,M,K)@(B,K,N), reshape A to (B*M,K), loop-preshuffle each B-slice or use a single reshaped GEMM if K and N are uniform. NEVER use torch.bmm.
+    - **Batched matmul**: For standard softmax attention, use build_flash_attn_func_module when constraints are met. For standalone batched GEMMs where B-matrix is a fixed weight shared across batch, reshape (B, M, K) to (B*M, K), use compile_preshuffle_gemm_a8, then reshape back. When both operands are dynamic activations (e.g., Q@K^T where flash attention doesn't fit), use `torch.bmm` — it dispatches a single rocBLAS strided batched GEMM call. NEVER use Python for-loops calling GEMM per batch/head element.
     - **Conv2d**: F.unfold (im2col) + compile_preshuffle_gemm_a8 (fp16 cast) + reshape to NCHW.
       Weight is shared across batch → preshuffle once. Cast patches to fp16.
       Do NOT fall back to torch.mm, torch.bmm, or F.conv2d — FlyDSL GEMM is mandatory for conv.
@@ -66,7 +71,8 @@ agent:
     - **Priority**: A correct translation with simple standalone kernels and zero fallbacks is ALWAYS better than a partially-fused translation that still has PyTorch fallbacks.
     - **Complex models**: Use FlyDSL for ALL ops; Conv2d via im2col+GEMM, MaxPool2d via custom kernel, BatchNorm2d via custom kernel
 
-    CRITICAL: Do NOT use torch.mm, torch.bmm, torch.matmul, F.linear, nn.Linear, F.conv2d, nn.Conv2d, F.batch_norm, nn.BatchNorm2d, F.max_pool2d, F.scaled_dot_product_attention, torch.ops.aten.convolution, torch.ops.aten.batch_norm, torch.batch_norm, or any torch.ops.aten.* compute op. ALL of these have FlyDSL replacements.
+    CRITICAL: Do NOT use torch.mm, torch.matmul, F.linear, nn.Linear, F.conv2d, nn.Conv2d, F.batch_norm, nn.BatchNorm2d, F.max_pool2d, F.scaled_dot_product_attention, torch.ops.aten.convolution, torch.ops.aten.batch_norm, torch.batch_norm, or any torch.ops.aten.* compute op. ALL of these have FlyDSL replacements.
+    Exception: `torch.bmm` is acceptable ONLY for activation×activation batched matmuls when flash attention cannot be used (head_dim>256 or constraints unmet). NOT acceptable when one operand is a weight (use preshuffle GEMM) or when flash attention fits.
     Acceptable PyTorch usage (structural only): F.unfold (im2col), F.pad, tensor reshape/view/transpose/permute/contiguous, torch.empty/torch.zeros/torch.randn (tensor creation).
 
   instance_template: |

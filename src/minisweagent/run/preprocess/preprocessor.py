@@ -554,6 +554,10 @@ def run_preprocessor(
         if state.output_dir is None:
             state.output_dir = output_dir
 
+    if os.environ.get("GEAK_SKIP_PROFILING", "").strip() == "1":
+        state.skip_profiling = True
+        logger.info("GEAK_SKIP_PROFILING=1 -- will skip kernel-profile stage")
+
     ctx: dict[str, Any] = {}
 
     # ── Normalise structured commands ────────────────────────────────

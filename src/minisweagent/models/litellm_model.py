@@ -82,13 +82,9 @@ def convert_openai_tools_to_litellm(
         function: dict[str, Any] = {
             "name": name,
             "description": func.get("description", ""),
-            "input_schema": func.get(
+            "parameters": func.get(
                 "parameters",
-                {
-                    "type": "object",
-                    "properties": {},
-                    "required": [],
-                },
+                {"type": "object", "properties": {}, "required": []},
             ),
         }
         entry: dict[str, Any] = {"type": "function", "function": function}

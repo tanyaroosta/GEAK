@@ -266,7 +266,10 @@ class ToolRuntime:
         args = tool_call.get("arguments", {})
 
         if name not in self._tool_table:
-            raise ValueError(f"Unknown tool: {name}")
+            return {
+                "output": f"Tool {name} not found. Please use the available tools.",
+                "returncode": 1,
+            }
 
         if name == "bash" and "command" not in args:
             args = {**args, "command": ""}

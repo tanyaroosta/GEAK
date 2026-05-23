@@ -29,8 +29,51 @@ from minisweagent.run.task_file import (
     create_worktree,
     create_worktree_with_patch,
 )
+from minisweagent.run.utils.worktree_overlay import build_overlay_env
 
 logger = logging.getLogger(__name__)
+
+
+def _apply_worktree_overlay_env(
+    patched_env: dict[str, str],
+    repo_path: Path,
+    worktree_path: Path,
+    *,
+    label: str = "",
+    console=None,
+) -> None:
+    """Merge worktree-overlay env vars into *patched_env* in place.
+
+    Without this, test subprocesses ``import <framework>`` would resolve to
+    the framework's installed location (e.g. ``site-packages``) instead of
+    the worktree -- silently invalidating every agent edit. The overlay also
+    symlinks prebuilt ``.so`` from the install dir into the worktree so
+    Python-only edits don't force a full C++ rebuild.
+
+    Errors degrade to a debug log + no-op so a discovery failure can never
+    break agent startup.
+    """
+    try:
+        overlay = build_overlay_env(repo_path, worktree_path)
+    except Exception as exc:  # belt-and-suspenders
+        logger.warning("worktree overlay failed for %s (%s): %s", worktree_path, label, exc)
+        return
+
+    if not overlay:
+        return
+
+    if "PYTHONPATH" in overlay:
+        overlay["PYTHONPATH"] = os.pathsep.join(
+            filter(None, [overlay["PYTHONPATH"], patched_env.get("PYTHONPATH", "")])
+        )
+
+    patched_env.update(overlay)
+
+    if console:
+        keys = ", ".join(sorted(overlay.keys()))
+        with _stdout_lock:
+            console.print(f"[dim]Worktree overlay env for {label or worktree_path.name}: {keys}[/dim]")
+    logger.info("Worktree overlay env for %s (%s): %s", worktree_path, label, sorted(overlay.keys()))
 
 # ============================================================================
 # Thread-local stdout/stderr redirection
@@ -365,13 +408,21 @@ def run_parallel_heterogeneous(
         env_config_dict = base_env.config.__dict__.copy() if hasattr(base_env, "config") else {}
         env_config_dict["cwd"] = worktree_path_str
         # Create a NEW dict to avoid shared-reference race across threads
-        env_config_dict["env"] = {
+        patched_env_het = {
             **(env_config_dict.get("env") or {}),
             "HIP_VISIBLE_DEVICES": spec.hip_visible_devices,
             "GEAK_WORK_DIR": worktree_path_str,
             "GEAK_REPO_ROOT": str(repo_path.resolve()),
             "GEAK_GPU_DEVICE": spec.hip_visible_devices,
         }
+        _apply_worktree_overlay_env(
+            patched_env_het,
+            repo_path,
+            worktree_path,
+            label=f"agent_{agent_id}/{label}",
+            console=console,
+        )
+        env_config_dict["env"] = patched_env_het
 
         parallel_env = type(base_env)(**env_config_dict)
 
@@ -562,6 +613,13 @@ def run_pool(
             geak_harness = patched_env.get("GEAK_HARNESS")
             if isinstance(geak_harness, str) and geak_harness:
                 patched_env["GEAK_HARNESS"] = replace_paths(geak_harness, repo_path, wt_path)
+            _apply_worktree_overlay_env(
+                patched_env,
+                repo_path,
+                wt_path,
+                label=f"task_{task_id}/{label}",
+                console=console,
+            )
             env_config_dict["env"] = patched_env
             parallel_env = type(base_env)(**env_config_dict)
 

@@ -175,26 +175,18 @@ class SaveAndTestTool:
             # Surfacing this prominently in the tool output (instead of
             # only as a [SaveAndTest] log line) helps the agent recognise
             # and correct the mistake within the same round.
+            #
+            # An empty patch has TWO possible causes:
+            #   (a) the agent really did not modify any source file, OR
+            #   (b) ``git diff`` capture failed (e.g. broken submodule
+            #       gitlink in the worktree, dubious-ownership refusal, or
+            #       file-mode / encoding edge case).
+            # Conflating the two has historically misled agents into
+            # endlessly retrying writes that DID land on disk. Probe
+            # ``git status --porcelain`` to tell them apart and emit a
+            # different, accurate diagnostic for each case.
             if not patch_content.strip():
-                no_change_warning = (
-                    "\n\n"
-                    "============================================================\n"
-                    "WARNING: NO CODE CHANGES DETECTED in your worktree.\n"
-                    "------------------------------------------------------------\n"
-                    "This save_and_test call captured an EMPTY patch (0 bytes).\n"
-                    "The benchmark above ran on the BASELINE (unmodified) kernel.py.\n"
-                    "\n"
-                    "To test an optimization, you must EDIT kernel.py BEFORE\n"
-                    "calling save_and_test:\n"
-                    "  1. Use the `edit` / `str_replace` / `write` tool to modify\n"
-                    "     kernel.py with your optimization, OR\n"
-                    "  2. `git apply` a patch file you have prepared.\n"
-                    "\n"
-                    "save_and_test runs `git diff` to capture your changes — if\n"
-                    "no files were modified, there is nothing to test or verify.\n"
-                    "============================================================\n"
-                )
-                output = output + no_change_warning
+                output = output + self._format_empty_patch_diagnostic()
             return {"output": output, "returncode": 0 if test_passed else 1}
 
         except subprocess.TimeoutExpired:
@@ -686,12 +678,20 @@ class SaveAndTestTool:
                 *self._generated_helper_excludes(),
             ]
             exclude_args = " ".join(f"':(exclude){entry}'" for entry in excludes)
+            # ``--ignore-submodules=all`` is a defence in depth: nested git
+            # repos / submodules SHOULD already be neutralized by
+            # ``_neutralize_nested_git_repos`` at worktree creation time, but
+            # if a stray gitlink survives (e.g. a submodule the agent cloned
+            # mid-run) we must not let ``git`` fatal here and silently turn the
+            # whole patch into an empty string, which would falsely trip the
+            # "NO CODE CHANGES DETECTED" feedback path below.
             result = subprocess.run(
-                f"git add -N . && git diff --binary -- . {exclude_args}",
+                "git add -N . --ignore-errors && "
+                f"git diff --binary --ignore-submodules=all -- . {exclude_args}",
                 cwd=cwd,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=600,
                 shell=True,
             )
             return result.stdout
@@ -725,6 +725,100 @@ class SaveAndTestTool:
             return _normalize_diff_ruN_to_git(result.stdout, ctx.base_repo_path, cwd)
 
         return ""
+
+    def _probe_worktree_status(self) -> tuple[str, str, int]:
+        """Probe ``git status --porcelain`` to corroborate an empty patch.
+
+        Returns ``(stdout, stderr, returncode)``. Best-effort: if the cwd
+        isn't a git repo or anything else goes wrong, returns empty strings
+        and ``returncode = 0`` so callers default to the historic
+        "really no changes" message.
+        """
+        ctx = self.context
+        if not ctx:
+            return "", "", 0
+        cwd = ctx.cwd
+        if ctx.test_command:
+            cd_match = re.match(r"^cd\s+([^\s&]+)\s*&&", ctx.test_command)
+            if cd_match:
+                task_dir = cd_match.group(1)
+                if Path(task_dir).is_dir():
+                    cwd = task_dir
+        if not self._is_git_repo(Path(cwd)):
+            return "", "", 0
+        try:
+            result = subprocess.run(
+                ["git", "status", "--porcelain", "--ignore-submodules=all"],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return "", "", 1
+        return result.stdout, result.stderr, result.returncode
+
+    def _format_empty_patch_diagnostic(self) -> str:
+        """Build the diagnostic appended when ``git diff`` returned empty.
+
+        Distinguishes two cases via ``git status --porcelain``:
+          (a) Truly no edits — the agent never touched a source file.
+          (b) Edits exist on disk but capture failed (broken submodule
+              gitlink, dubious-ownership refusal, etc.). Surfacing this
+              separately prevents the agent from "fixing" a non-bug by
+              re-editing already-saved files.
+        """
+        status_out, status_err, status_rc = self._probe_worktree_status()
+        capture_failed = bool(status_out.strip()) or status_rc != 0
+
+        if capture_failed:
+            sample = "\n".join(status_out.strip().splitlines()[:10])
+            err_excerpt = (status_err or "").strip().splitlines()
+            err_tail = "\n".join(err_excerpt[-5:]) if err_excerpt else ""
+            return (
+                "\n\n"
+                "============================================================\n"
+                "WARNING: PATCH CAPTURE FAILED (changes detected, but diff is empty).\n"
+                "------------------------------------------------------------\n"
+                "save_and_test ran ``git diff`` and got zero bytes, but\n"
+                "``git status --porcelain`` reports modified files (or git\n"
+                "itself errored). The benchmark above therefore ran on the\n"
+                "BASELINE — your edits did NOT participate in the test.\n"
+                "\n"
+                "Common root causes:\n"
+                "  * A nested git repo / submodule has a dangling ``.git``\n"
+                "    gitlink in the worktree. Rename it to ``.git.bak``\n"
+                "    (e.g. ``find . -name .git -not -path ./.git -exec mv {} {}.bak \\;``)\n"
+                "    and call save_and_test again.\n"
+                "  * Worktree has ``dubious ownership`` — run\n"
+                "    ``git config --global --add safe.directory '*'``.\n"
+                "  * Edits live OUTSIDE the worktree (e.g. you wrote to the\n"
+                "    base repo path). Re-apply the changes inside the worktree.\n"
+                "\n"
+                "git status --porcelain (first 10 lines):\n"
+                f"{sample or '<empty>'}\n"
+                + (f"\ngit status stderr (tail):\n{err_tail}\n" if err_tail else "")
+                + "============================================================\n"
+            )
+
+        return (
+            "\n\n"
+            "============================================================\n"
+            "WARNING: NO CODE CHANGES DETECTED in your worktree.\n"
+            "------------------------------------------------------------\n"
+            "This save_and_test call captured an EMPTY patch (0 bytes).\n"
+            "The benchmark above ran on the BASELINE (unmodified) kernel.py.\n"
+            "\n"
+            "To test an optimization, you must EDIT kernel.py BEFORE\n"
+            "calling save_and_test:\n"
+            "  1. Use the `edit` / `str_replace` / `write` tool to modify\n"
+            "     kernel.py with your optimization, OR\n"
+            "  2. `git apply` a patch file you have prepared.\n"
+            "\n"
+            "save_and_test runs `git diff` to capture your changes — if\n"
+            "no files were modified, there is nothing to test or verify.\n"
+            "============================================================\n"
+        )
 
     # Evaluation infrastructure files that agents must never modify.
     # These are restored from git baseline before every test run.
@@ -786,7 +880,7 @@ class SaveAndTestTool:
                 cwd=str(cwd),
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=600,
             )
             if result.returncode != 0:
                 return
@@ -806,7 +900,7 @@ class SaveAndTestTool:
                     cwd=str(cwd),
                     capture_output=True,
                     text=True,
-                    timeout=10,
+                    timeout=600,
                 )
 
         except Exception as e:
@@ -834,7 +928,7 @@ class SaveAndTestTool:
                 cwd=str(cwd),
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=600,
             )
             if result.returncode != 0:
                 return
@@ -853,7 +947,7 @@ class SaveAndTestTool:
                     cwd=str(cwd),
                     capture_output=True,
                     text=True,
-                    timeout=10,
+                    timeout=600,
                 )
                 if baseline_result.returncode != 0:
                     continue
@@ -967,7 +1061,7 @@ class SaveAndTestTool:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                timeout=ctx.timeout,
+                timeout=3600,
                 env=test_env,
             )
 

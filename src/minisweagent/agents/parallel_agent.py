@@ -25,6 +25,7 @@ from minisweagent.run.utils.parallel_helpers import (
     _stdout_lock as _stdout_lock,
 )
 from minisweagent.run.utils.parallel_helpers import (
+    _apply_worktree_overlay_env,
     redirect_output_to_file,
     run_parallel_heterogeneous,
     run_pool,
@@ -497,6 +498,16 @@ class ParallelAgent(DefaultAgent):
                         console.print(f"[bold green]Parallel agent {agent_id} using GPU {gpu_id}[/bold green]")
                         if hasattr(sys.stdout, "flush"):
                             sys.stdout.flush()
+            # Make agent edits inside the worktree visible to test subprocesses:
+            # prepend the worktree to PYTHONPATH and redirect framework JIT caches
+            # so prebuilt `.so` from the global install does not mask the edits.
+            _apply_worktree_overlay_env(
+                new_env,
+                repo_path_resolved,
+                worktree_path,
+                label=f"parallel_{agent_id}",
+                console=console,
+            )
             env_config_dict["env"] = new_env
             parallel_env = type(base_env)(**env_config_dict)
 

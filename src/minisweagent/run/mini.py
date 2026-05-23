@@ -582,11 +582,11 @@ def main(
             profiling_metrics=_bm,
         )
         if _mem_ctx:
-            task_content = (
-                task_content
-                + "\n\n### Optimization Memory (from past kernel optimization runs)\n"
-                + _mem_ctx
-            )
+            # task_content = (
+            #     task_content
+            #     + "\n\n### Optimization Memory (from past kernel optimization runs)\n"
+            #     + _mem_ctx
+            # )
             logger.info("Cross-session memory injected into homogeneous task (%d chars)", len(_mem_ctx))
         else:
             logger.info("Cross-session memory: no relevant experiences found")

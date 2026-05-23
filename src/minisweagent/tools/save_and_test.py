@@ -18,7 +18,11 @@ from minisweagent.run.postprocess.benchmark_parsing import (
     extract_latency_ms,
     parse_shape_latencies_ms,
 )
-from minisweagent.run.utils.generated_artifacts import generated_helper_excludes
+from minisweagent.run.utils.generated_artifacts import (
+    generated_helper_excludes,
+    jit_cache_diff_basename_excludes,
+    strip_jit_cache_sections,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -694,10 +698,15 @@ class SaveAndTestTool:
                 timeout=600,
                 shell=True,
             )
-            return result.stdout
+            return self._strip_jit_cache_from_patch(result.stdout)
 
         if ctx.base_repo_path and ctx.base_repo_path.exists():
-            excludes = [".git", "__pycache__", *self._generated_helper_excludes()]
+            excludes = [
+                ".git",
+                "__pycache__",
+                *jit_cache_diff_basename_excludes(),
+                *self._generated_helper_excludes(),
+            ]
             if ctx.patch_output_dir:
                 run_dir_name = Path(ctx.patch_output_dir).resolve().parent.name
                 if run_dir_name:
@@ -722,9 +731,41 @@ class SaveAndTestTool:
             # without choking on absolute paths like
             # ``--- /home/user/repo/.../kernel.py``. Otherwise eval fails
             # with "kernel.py: No such file or directory".
-            return _normalize_diff_ruN_to_git(result.stdout, ctx.base_repo_path, cwd)
+            normalized = _normalize_diff_ruN_to_git(result.stdout, ctx.base_repo_path, cwd)
+            # Belt-and-suspenders: even with basename ``--exclude=`` flags
+            # above, a stray JIT-cache hunk could survive (e.g. if diff's
+            # version doesn't honour a particular basename). Post-strip
+            # the rendered patch the same way the git path does.
+            return self._strip_jit_cache_from_patch(normalized)
 
         return ""
+
+    @staticmethod
+    def _strip_jit_cache_from_patch(patch_text: str) -> str:
+        """Drop any ``diff --git`` section whose path is a JIT runtime cache.
+
+        Layer A of the "no JIT pkls in final_report.optimized_codes" fix.
+        ``git add -N . && git diff`` happily captures the 693+ 0-byte
+        flydsl_cache placeholder pkls that aiter's JIT writes when the
+        harness imports the package. Passing a recursive ``:(exclude,glob)``
+        pathspec to git is fragile (depends on git version + magic-word
+        handling), so we instead let git emit the full diff and then
+        textually strip out the JIT-cache sections here. Layer B
+        (collect_optimized_codes) provides defence-in-depth in case a new
+        JIT cache pattern slips past this filter.
+        """
+
+        if not patch_text:
+            return patch_text
+        sanitized, removed = strip_jit_cache_sections(patch_text)
+        if removed:
+            logger.info(
+                "save_and_test: stripped %d JIT-cache section(s) from captured patch "
+                "(sample: %s)",
+                len(removed),
+                ", ".join(removed[:3]),
+            )
+        return sanitized
 
     def _probe_worktree_status(self) -> tuple[str, str, int]:
         """Probe ``git status --porcelain`` to corroborate an empty patch.

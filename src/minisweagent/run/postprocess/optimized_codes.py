@@ -33,6 +33,7 @@ from minisweagent.run.postprocess.evaluation import (
     cleanup_eval_worktree,
     setup_eval_worktree,
 )
+from minisweagent.run.utils.generated_artifacts import is_jit_cache_artifact
 from minisweagent.run.utils.git_safe_env import get_git_safe_env
 
 logger = logging.getLogger(__name__)
@@ -132,6 +133,49 @@ def _classify_entries(
             # post-patch artifact still gets snapshotted.
             modified.append(paths[0])
     return added, modified, deleted, renamed
+
+
+def _drop_jit_cache_paths(
+    added: list[str],
+    modified: list[str],
+    deleted: list[str],
+    renamed: list[dict[str, str]],
+) -> tuple[
+    list[str],
+    list[str],
+    list[str],
+    list[dict[str, str]],
+    list[str],
+]:
+    """Filter JIT-cache paths out of the classified diff entries.
+
+    Layer B of the "no JIT pkls in final_report.optimized_codes" fix:
+    even if the upstream patch capture in ``save_and_test`` failed to
+    strip a flydsl_cache pkl (e.g. brand-new JIT cache pattern we haven't
+    enumerated yet), final_report.json still ends up clean here. The
+    function returns the four scrubbed lists plus a sorted list of the
+    paths that were dropped, so the manifest can expose what was filtered.
+    """
+
+    kept_added = [p for p in added if not is_jit_cache_artifact(p)]
+    kept_modified = [p for p in modified if not is_jit_cache_artifact(p)]
+    kept_deleted = [p for p in deleted if not is_jit_cache_artifact(p)]
+    kept_renamed: list[dict[str, str]] = []
+    dropped: set[str] = set()
+    dropped.update(p for p in added if is_jit_cache_artifact(p))
+    dropped.update(p for p in modified if is_jit_cache_artifact(p))
+    dropped.update(p for p in deleted if is_jit_cache_artifact(p))
+    for entry in renamed:
+        to_path = entry.get("to", "")
+        from_path = entry.get("from", "")
+        if is_jit_cache_artifact(to_path) or is_jit_cache_artifact(from_path):
+            if to_path:
+                dropped.add(to_path)
+            if from_path and from_path != to_path:
+                dropped.add(from_path)
+            continue
+        kept_renamed.append(entry)
+    return kept_added, kept_modified, kept_deleted, kept_renamed, sorted(dropped)
 
 
 def _copy_snapshot(
@@ -247,6 +291,23 @@ def collect_optimized_codes(
         entries = _git_diff_name_status(eval_dir)
         added, modified, deleted, renamed = _classify_entries(entries)
 
+        # Defence in depth: drop any JIT runtime cache files (aiter
+        # flydsl_cache pkls, triton cache, etc.) before snapshotting. The
+        # upstream patch capture in ``save_and_test`` also strips these,
+        # but a brand-new JIT cache pattern would otherwise leak into
+        # final_report.json's optimized_codes the same way the 693-pkl
+        # incident did.
+        added, modified, deleted, renamed, filtered_jit_cache = _drop_jit_cache_paths(
+            added, modified, deleted, renamed
+        )
+        if filtered_jit_cache:
+            logger.info(
+                "collect_optimized_codes: dropped %d JIT-cache path(s) from snapshot "
+                "(sample: %s)",
+                len(filtered_jit_cache),
+                ", ".join(filtered_jit_cache[:3]),
+            )
+
         if target_dir.exists():
             shutil.rmtree(target_dir, ignore_errors=True)
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -268,15 +329,17 @@ def collect_optimized_codes(
             "deleted": sorted(deleted),
             "renamed": sorted(renamed, key=lambda r: (r.get("from", ""), r.get("to", ""))),
             "total_bytes": total_bytes,
+            "filtered_jit_cache": filtered_jit_cache,
         }
         logger.info(
-            "collect_optimized_codes: snapshotted %d file(s) (%d added, %d modified, %d deleted, %d renamed) "
-            "totalling %d bytes at %s",
+            "collect_optimized_codes: snapshotted %d file(s) (%d added, %d modified, %d deleted, %d renamed, "
+            "%d JIT-cache dropped) totalling %d bytes at %s",
             len(files_copied),
             len(added),
             len(modified),
             len(deleted),
             len(renamed),
+            len(filtered_jit_cache),
             total_bytes,
             target_dir,
         )

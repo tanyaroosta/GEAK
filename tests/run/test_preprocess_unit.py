@@ -1370,3 +1370,162 @@ class TestCommandmentHardcodesHarness:
             assert content.count("test_harness.py") == content.count(harness_abs), (
                 "Harness filename appears without its full absolute prefix"
             )
+
+
+# ===================================================================
+# Test: UTA production shape contract extraction
+# ===================================================================
+#
+# These tests guard the harness-shape narrowing fix: when the user task
+# embeds kernel runtime metadata with `input_shapes`, the UTA must inject
+# a PRODUCTION SHAPE CONTRACT block so the LLM does not invent sweep
+# shapes that wash out optimization signals in the geometric-mean metric.
+
+class TestExtractProductionShapes:
+    """`_extract_production_shapes` must pull input_shapes out of a JSON metadata fence."""
+
+    @staticmethod
+    def _user_task(metadata: dict) -> str:
+        return (
+            "# TASK: optimize silu_and_mul\n\n"
+            "Kernel runtime metadata:\n"
+            "```json\n"
+            + json.dumps(metadata, indent=2)
+            + "\n```\n\nHardware notes: ...\n"
+        )
+
+    def test_extracts_single_production_shape(self):
+        from minisweagent.run.preprocess.unit_test_agent import _extract_production_shapes
+
+        md = {"input_shapes": [{"call_num": 64, "shape": "((15360, 25600), (15360, 51200))"}]}
+        shapes = _extract_production_shapes(self._user_task(md))
+        assert shapes == md["input_shapes"]
+
+    def test_filters_to_call_num_gt_zero(self):
+        from minisweagent.run.preprocess.unit_test_agent import _extract_production_shapes
+
+        md = {
+            "input_shapes": [
+                {"call_num": 0, "shape": "(1, 1)"},
+                {"call_num": 32, "shape": "(15360, 5120)"},
+                {"call_num": 64, "shape": "(15360, 51200)"},
+            ]
+        }
+        shapes = _extract_production_shapes(self._user_task(md))
+        assert len(shapes) == 2
+        assert all(s["call_num"] > 0 for s in shapes)
+
+    def test_falls_back_when_no_call_num_positive(self):
+        """If none have call_num > 0, keep every dict entry as a fallback."""
+        from minisweagent.run.preprocess.unit_test_agent import _extract_production_shapes
+
+        md = {
+            "input_shapes": [
+                {"call_num": 0, "shape": "(1, 1)"},
+                {"shape": "(2, 2)"},
+            ]
+        }
+        shapes = _extract_production_shapes(self._user_task(md))
+        assert len(shapes) == 2
+
+    def test_returns_none_when_no_input_shapes(self):
+        from minisweagent.run.preprocess.unit_test_agent import _extract_production_shapes
+
+        md = {"kernel_name": "foo"}
+        assert _extract_production_shapes(self._user_task(md)) is None
+
+    def test_returns_none_when_input_shapes_empty(self):
+        from minisweagent.run.preprocess.unit_test_agent import _extract_production_shapes
+
+        md = {"input_shapes": []}
+        assert _extract_production_shapes(self._user_task(md)) is None
+
+    def test_returns_none_for_unparseable_json(self):
+        from minisweagent.run.preprocess.unit_test_agent import _extract_production_shapes
+
+        bad = "```json\n{not valid json}\n```"
+        assert _extract_production_shapes(bad) is None
+
+    def test_returns_none_for_empty_input(self):
+        from minisweagent.run.preprocess.unit_test_agent import _extract_production_shapes
+
+        assert _extract_production_shapes("") is None
+        assert _extract_production_shapes(None) is None  # type: ignore[arg-type]
+
+    def test_handles_multiple_json_blocks_picks_first_with_shapes(self):
+        from minisweagent.run.preprocess.unit_test_agent import _extract_production_shapes
+
+        task = (
+            "```json\n" + json.dumps({"unrelated": 1}) + "\n```\n\n"
+            + "```json\n" + json.dumps({"input_shapes": [{"call_num": 8, "shape": "(2, 2)"}]}) + "\n```\n"
+        )
+        shapes = _extract_production_shapes(task)
+        assert shapes == [{"call_num": 8, "shape": "(2, 2)"}]
+
+
+class TestFormatProductionShapeDirective:
+    """`_format_production_shape_directive` must emit a forceful, parseable contract."""
+
+    def test_single_shape_directive_says_exactly_one(self):
+        from minisweagent.run.preprocess.unit_test_agent import _format_production_shape_directive
+
+        out = _format_production_shape_directive(
+            [{"call_num": 64, "shape": "((15360, 25600),)"}]
+        )
+        assert "PRODUCTION SHAPE CONTRACT" in out
+        assert "EXACTLY 1 input shape" in out
+        assert "len(ALL_CONFIGS) MUST equal 1" in out
+        assert "((15360, 25600),)" in out
+        # Single-shape mode must NOT prescribe the weighted-mean metric.
+        assert "AGGREGATE METRIC" not in out
+        # Must instruct writing the sentinel to harness_shapes_source.txt.
+        assert "user_task:production" in out
+
+    def test_multi_shape_directive_includes_weighted_mean(self):
+        from minisweagent.run.preprocess.unit_test_agent import _format_production_shape_directive
+
+        out = _format_production_shape_directive(
+            [
+                {"call_num": 64, "shape": "(a, b)"},
+                {"call_num": 128, "shape": "(c, d)"},
+            ]
+        )
+        assert "EXACTLY 2 input shape" in out
+        assert "len(ALL_CONFIGS) MUST equal 2" in out
+        assert "AGGREGATE METRIC" in out
+        assert "call_num-weighted" in out
+        assert "sum(call_num_i * latency_ms_i)" in out
+
+    def test_directive_lists_shapes_in_input_order(self):
+        from minisweagent.run.preprocess.unit_test_agent import _format_production_shape_directive
+
+        out = _format_production_shape_directive(
+            [
+                {"call_num": 8, "shape": "FIRST_SHAPE"},
+                {"call_num": 16, "shape": "SECOND_SHAPE"},
+            ]
+        )
+        first_idx = out.find("FIRST_SHAPE")
+        second_idx = out.find("SECOND_SHAPE")
+        assert 0 < first_idx < second_idx, "shapes must appear in input order"
+
+    def test_directive_forbids_sweep_expansion(self):
+        from minisweagent.run.preprocess.unit_test_agent import _format_production_shape_directive
+
+        out = _format_production_shape_directive([{"call_num": 1, "shape": "(1,)"}])
+        # Spell out the forbidden patterns so the LLM cannot rationalize a sweep.
+        assert "for M in" in out
+        assert "for N in" in out
+        assert "launch-overhead" in out
+
+    def test_directive_optional_dtype_field(self):
+        from minisweagent.run.preprocess.unit_test_agent import _format_production_shape_directive
+
+        out_with = _format_production_shape_directive(
+            [{"call_num": 1, "shape": "(1,)", "dtype": "fp8_e4m3"}]
+        )
+        out_without = _format_production_shape_directive(
+            [{"call_num": 1, "shape": "(1,)"}]
+        )
+        assert "fp8_e4m3" in out_with
+        assert "dtype=" not in out_without

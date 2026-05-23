@@ -350,3 +350,131 @@ class TestDefensive:
         # when the source isn't a real file, but at minimum no escape happened)
         files_outside = [f for f in manifest["files"] if f.startswith("..") or os.path.isabs(f)]
         assert files_outside == []
+
+
+# ---------------------------------------------------------------------------
+# JIT runtime cache filtering (Layer B defence-in-depth)
+# ---------------------------------------------------------------------------
+#
+# Even if save_and_test's Layer A post-strip ever misses a JIT cache pattern,
+# collect_optimized_codes must scrub flydsl_cache / .triton / triton_cache /
+# torch_compile_cache / .aiter_jit / jit/(build|__pycache__) paths from the
+# manifest so they don't pollute final_report.json. We exercise that here
+# by injecting synthetic JIT cache entries via the same monkeypatch hook
+# used by TestDefensive.
+
+
+class TestJitCacheFilter:
+
+    def test_jit_pkls_dropped_from_manifest_and_snapshot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The realistic failure mode: 1 real kernel change + N flydsl_cache
+        pkls slipped past Layer A. Manifest must show only the real change,
+        and the JIT pkls must be reported under filtered_jit_cache."""
+        repo = tmp_path / "repo"
+        _init_git_repo(repo, {"aiter/ops/foo.py": "v1\n"})
+        patch = _make_patch_from_changes(repo, write={"aiter/ops/foo.py": "v2\n"})
+        out = tmp_path / "out"
+        out.mkdir()
+
+        from minisweagent.run.postprocess import optimized_codes as mod
+
+        original = mod._git_diff_name_status
+
+        def _inject_jit_pkls(eval_dir):  # type: ignore[no-untyped-def]
+            entries = original(eval_dir)
+            for i in range(50):
+                rel = (
+                    f"aiter/jit/flydsl_cache/launch_gemm_{i:03d}/"
+                    f"hash_{i:03d}.pkl"
+                )
+                entries.append(("A", [rel]))
+            entries.append(("A", ["pkg/.triton/cache/blob"]))
+            entries.append(("A", ["pkg/torch_compile_cache/0/out.py"]))
+            entries.append(("M", ["aiter/jit/build/foo.o"]))
+            return entries
+
+        monkeypatch.setattr(mod, "_git_diff_name_status", _inject_jit_pkls)
+
+        manifest = collect_optimized_codes(repo, patch, out)
+
+        assert manifest["status"] == "complete"
+        assert manifest["added"] == [], "JIT pkls must not appear in added"
+        assert manifest["modified"] == ["aiter/ops/foo.py"], (
+            "jit/build/foo.o must NOT be in modified -- only the real source change"
+        )
+        assert manifest["files"] == ["aiter/ops/foo.py"], (
+            "snapshot files list must not contain JIT cache paths"
+        )
+
+        dropped = manifest.get("filtered_jit_cache", [])
+        assert len(dropped) == 50 + 3, (
+            f"expected 53 dropped JIT entries, got {len(dropped)}: {dropped[:5]}"
+        )
+        assert all(
+            "flydsl_cache" in p
+            or ".triton" in p
+            or "torch_compile_cache" in p
+            or "jit/build" in p
+            for p in dropped
+        )
+
+        # And nothing JIT-cache-shaped landed on disk under optimized_codes/.
+        snap_root = out / DEFAULT_TARGET_DIR_NAME
+        assert (snap_root / "aiter" / "ops" / "foo.py").is_file()
+        assert not (snap_root / "aiter" / "jit").exists()
+        assert not (snap_root / "pkg").exists()
+
+    def test_clean_patch_has_empty_filtered_jit_cache(
+        self, tmp_path: Path
+    ) -> None:
+        """When no JIT paths are present, filtered_jit_cache is [] but
+        still present in the manifest (so consumers can rely on it)."""
+        repo = tmp_path / "repo"
+        _init_git_repo(repo, {"a.py": "v1\n"})
+        patch = _make_patch_from_changes(repo, write={"a.py": "v2\n"})
+        out = tmp_path / "out"
+        out.mkdir()
+
+        manifest = collect_optimized_codes(repo, patch, out)
+
+        assert manifest["status"] == "complete"
+        assert "filtered_jit_cache" in manifest
+        assert manifest["filtered_jit_cache"] == []
+        assert manifest["modified"] == ["a.py"]
+
+    def test_renamed_jit_path_dropped_with_both_sides_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = tmp_path / "repo"
+        _init_git_repo(repo, {"a.py": "v1\n"})
+        patch = _make_patch_from_changes(repo, write={"a.py": "v2\n"})
+        out = tmp_path / "out"
+        out.mkdir()
+
+        from minisweagent.run.postprocess import optimized_codes as mod
+
+        original = mod._git_diff_name_status
+
+        def _inject_renamed_jit(eval_dir):  # type: ignore[no-untyped-def]
+            entries = original(eval_dir)
+            entries.append(
+                (
+                    "R100",
+                    [
+                        "aiter/jit/flydsl_cache/old/a.pkl",
+                        "aiter/jit/flydsl_cache/new/a.pkl",
+                    ],
+                )
+            )
+            return entries
+
+        monkeypatch.setattr(mod, "_git_diff_name_status", _inject_renamed_jit)
+
+        manifest = collect_optimized_codes(repo, patch, out)
+        assert manifest["status"] == "complete"
+        assert manifest["renamed"] == []
+        dropped = set(manifest["filtered_jit_cache"])
+        assert "aiter/jit/flydsl_cache/old/a.pkl" in dropped
+        assert "aiter/jit/flydsl_cache/new/a.pkl" in dropped

@@ -6,6 +6,7 @@ results are formatted into an enriched context that includes kernel analysis,
 language-specific guidance, and pointers to files the agent must read.
 """
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -201,6 +202,123 @@ def format_discovery_for_agent(result) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Production shape contract extraction
+# ---------------------------------------------------------------------------
+#
+# Why this exists:
+#   The unit_test_agent (UTA) is an LLM that writes a Python harness. The
+#   harness's ALL_CONFIGS list is the single source of truth for which
+#   shapes get benchmarked. Historically the LLM tended to mirror a
+#   discovered benchmark file's full sweep (e.g. M in {1, 8, 32, ..., 16384})
+#   even when the user task already supplied 1-2 explicit production shapes.
+#
+#   Polluting ALL_CONFIGS with launch-overhead-bound tiny shapes makes the
+#   geometric-mean latency metric mathematically insensitive to speedup on
+#   the dominant production shape: a 3-5x kernel speedup on the only shape
+#   that matters in production shrinks to a barely-visible ~1.05x once
+#   averaged with a dozen unoptimizable small-shape entries, which then
+#   trips the GEAK early-exit "no meaningful improvement" path.
+#
+#   Soft prompt hints alone were not enough -- the LLM kept inventing
+#   sweeps. So we now programmatically parse the kernel runtime metadata
+#   JSON embedded in the user task, pull out the declared input_shapes
+#   (filtering to call_num > 0 = actually exercised in production), and
+#   inject a HARD-ENFORCEMENT block at the top of the UTA task message.
+
+_TASK_METADATA_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+def _extract_production_shapes(user_task: str) -> list[dict] | None:
+    """Parse user_task and return the production input_shapes list, or None.
+
+    Looks for a fenced ```json ... ``` block (the "Kernel runtime metadata"
+    section emitted by the kernel-agent prompt builder), tries to load it
+    as JSON, and pulls out ``input_shapes``. When any entry has
+    ``call_num > 0`` we keep only those entries (real production calls);
+    otherwise we keep every entry that is a dict.
+
+    Returns None when nothing parseable was found, so the caller can use
+    ``if shapes:`` to decide whether to emit the contract block.
+    """
+    if not user_task:
+        return None
+    for block in _TASK_METADATA_RE.findall(user_task):
+        try:
+            md = json.loads(block)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(md, dict):
+            continue
+        raw = md.get("input_shapes")
+        if not isinstance(raw, list) or not raw:
+            continue
+        dict_entries = [s for s in raw if isinstance(s, dict)]
+        if not dict_entries:
+            continue
+        production = [s for s in dict_entries if (s.get("call_num") or 0) > 0]
+        return production or dict_entries
+    return None
+
+
+def _format_production_shape_directive(shapes: list[dict]) -> str:
+    """Build the PRODUCTION SHAPE CONTRACT block from extracted shapes."""
+    n = len(shapes)
+    lines: list[str] = [
+        "## PRODUCTION SHAPE CONTRACT (HARD ENFORCEMENT -- overrides every other shape source)",
+        "",
+        f"This kernel's production workload exercises EXACTLY {n} input shape(s).",
+        "Your harness's full config list (`ALL_CONFIGS`, `TEST_SHAPES`, `x_vals_list`,",
+        f"or equivalent) MUST contain EXACTLY {n} entry/entries, in the order shown below.",
+        "",
+    ]
+    for i, s in enumerate(shapes):
+        shape = s.get("shape", "?")
+        call_num = s.get("call_num", "?")
+        dtype = s.get("dtype")
+        entry = f"  [{i}] shape={shape}  call_num={call_num}"
+        if dtype:
+            entry += f"  dtype={dtype}"
+        lines.append(entry)
+    lines.extend(
+        [
+            "",
+            "ABSOLUTE RULES (any violation = harness is wrong, you must fix it before submitting):",
+            f"  - len(ALL_CONFIGS) MUST equal {n}. Not 5, not 12, not 25 -- exactly {n}.",
+            "  - DO NOT add a sweep like `for M in [1, 8, 32, 64, ..., 16384]` or",
+            "    `for N in [1024, 4096, 8192]` lifted from a discovered benchmark",
+            "    file. Those sweeps include launch-overhead-bound tiny shapes that",
+            "    pollute the aggregated latency metric and mathematically pin the",
+            "    reported speedup near 1.00x even when the dominant production shape",
+            "    is sped up 3-5x. We have measured this and it is the dominant",
+            "    reason previous GEAK runs reported no improvement.",
+            "  - DO NOT add 'edge cases', 'representative cases', or 'small/medium/large'",
+            "    shapes that are not in the contract above.",
+            "  - --full-benchmark, --benchmark, --correctness all iterate over the",
+            f"    same {n} production shape(s). --profile may use the first min({n}, 5).",
+            "",
+        ]
+    )
+    if n > 1:
+        lines.extend(
+            [
+                "AGGREGATE METRIC (when N > 1):",
+                "  - Report `GEAK_RESULT_LATENCY_MS` as the call_num-weighted MEAN, not the",
+                "    unweighted geometric mean:",
+                "        agg = sum(call_num_i * latency_ms_i) / sum(call_num_i)",
+                "  - This reflects the real per-invocation cost in the production workload.",
+                "",
+            ]
+        )
+    lines.append(
+        "Write the literal string `user_task:production` to "
+        "`harness_shapes_source.txt`. The contract above is the SINGLE source of "
+        "truth for shapes; do NOT consult any discovered benchmark file's case list "
+        "for ALL_CONFIGS, only for kernel-invocation patterns / input construction helpers."
+    )
+    return "\n".join(lines)
+
+
 def run_unit_test_agent(
     *,
     model: Model,
@@ -269,13 +387,21 @@ def run_unit_test_agent(
         # The mini_unit_test_agent.yaml system prompt has a matching rule
         # that recognises this block and uses its shape/dtype contract in
         # preference to the discovered benchmark file's defaults.
-        task = (
+        prefix = (
             "USER TASK CONTEXT (production workload contract -- HIGHEST PRIORITY):\n"
             "================================================================\n"
             + user_task.strip()
             + "\n================================================================\n\n"
-            + task
         )
+        # When the user task embeds a kernel runtime metadata JSON with
+        # input_shapes, surface those shapes as a machine-extracted
+        # PRODUCTION SHAPE CONTRACT directive immediately after the raw
+        # user task. This is what actually forces ALL_CONFIGS to match
+        # production -- the YAML system prompt alone was not strong enough.
+        production = _extract_production_shapes(user_task)
+        if production:
+            prefix += _format_production_shape_directive(production) + "\n\n"
+        task = prefix + task
 
     exit_status, result = agent.run(task)
     if exit_status != "Submitted":

@@ -4,12 +4,19 @@ GEAK runs often materialize temporary harness helpers, standalone benchmark
 binaries, and wrapper scripts at the worktree root. Those artifacts should not
 be treated as source patches, and can later break ``git apply`` during round
 evaluation when they leak into patch capture.
+
+This module also handles JIT runtime caches (aiter flydsl_cache, triton
+caches, etc.) that get populated DEEP inside the repo tree (not at the
+worktree root) when the agent runs the test harness. Those caches are not
+covered by the root-level "generated helper" patterns and require a separate
+predicate / strip pass.
 """
 
 from __future__ import annotations
 
 import re
 import subprocess
+from collections.abc import Callable
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 
@@ -124,11 +131,18 @@ def _parse_git_diff_paths(header: str) -> tuple[str, str] | None:
     return a_path, b_path
 
 
-def strip_generated_helper_sections(patch_text: str) -> tuple[str, list[str]]:
-    """Drop diff sections that touch generated helper artifacts.
+def _strip_diff_sections(
+    patch_text: str,
+    predicate: Callable[[str], bool],
+) -> tuple[str, list[str]]:
+    """Generic helper: drop ``diff --git`` sections whose path satisfies *predicate*.
 
-    Returns ``(sanitized_patch_text, removed_paths)``. Only ``diff --git`` style
-    sections are filtered; non-diff preamble is preserved.
+    Used by both :func:`strip_generated_helper_sections` and
+    :func:`strip_jit_cache_sections` so the two filters stay behaviourally
+    identical (only the predicate differs).
+
+    Returns ``(sanitized_patch_text, removed_paths)``. Non-diff preamble and
+    sections without parseable ``diff --git`` headers are preserved verbatim.
     """
 
     if not patch_text.strip():
@@ -164,12 +178,126 @@ def strip_generated_helper_sections(patch_text: str) -> tuple[str, list[str]]:
             kept.extend(section)
             continue
         a_path, b_path = parsed
-        if is_generated_helper_artifact(a_path) or is_generated_helper_artifact(b_path):
+        if predicate(a_path) or predicate(b_path):
             removed.append(b_path or a_path)
             continue
         kept.extend(section)
 
     return "".join(kept), removed
+
+
+def strip_generated_helper_sections(patch_text: str) -> tuple[str, list[str]]:
+    """Drop diff sections that touch generated helper artifacts.
+
+    Returns ``(sanitized_patch_text, removed_paths)``. Only ``diff --git`` style
+    sections are filtered; non-diff preamble is preserved.
+    """
+
+    return _strip_diff_sections(patch_text, is_generated_helper_artifact)
+
+
+# ---------------------------------------------------------------------------
+# JIT runtime cache exclusion
+# ---------------------------------------------------------------------------
+#
+# Why this exists, separate from "generated helpers":
+#   The patterns above target files the GEAK *infrastructure* writes at the
+#   worktree root (build dirs, harness scripts, etc.). They do NOT cover the
+#   files that the *kernel under test* writes inside the package tree when
+#   its JIT compiler runs -- e.g. aiter's flydsl_cache populates 693+
+#   placeholder pkl files under ``aiter/jit/flydsl_cache/launch_gemm_*/``
+#   the first time a harness imports aiter. Those files get caught by
+#   ``git add -N .`` in save_and_test._get_patch_content and ride along
+#   inside every patch, eventually polluting final_report.json's
+#   ``optimized_codes`` with hundreds of 0-byte "added" entries.
+#
+#   The patterns here match by *path segment*, anywhere in the tree, so a
+#   nested cache like ``aiter/jit/flydsl_cache/...`` is caught even though
+#   it isn't at the worktree root.
+
+# Path segments that unambiguously indicate a JIT runtime cache anywhere in
+# the tree. A path is flagged as a JIT cache artifact iff any of its
+# segments is in this set.
+_JIT_CACHE_PATH_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "flydsl_cache",       # aiter flydsl JIT cache (the 693-pkl offender)
+        ".triton",            # triton's per-user JIT cache (if it leaks in)
+        "triton_cache",       # alternate triton cache layout
+        "torch_compile_cache",  # torch.compile artefact dir
+        ".aiter_jit",         # aiter JIT scratch (root version already in
+                              # _ROOT_GENERATED_DIRS; this catches nested copies)
+    }
+)
+
+# Directory names that are JIT build outputs only when they live UNDER a
+# ``jit`` segment. We intentionally do NOT blanket-exclude top-level
+# ``build/`` or ``__pycache__/`` here -- those have their own handling
+# (root-only or ``*.pyc`` glob).
+_JIT_NESTED_BUILD_DIRS: frozenset[str] = frozenset({"build", "__pycache__"})
+
+
+def is_jit_cache_artifact(rel_path: str | None) -> bool:
+    """Return True when *rel_path* lives inside a known JIT runtime cache.
+
+    Matches:
+      * any path whose any segment is in ``_JIT_CACHE_PATH_SEGMENTS``
+        (e.g. ``aiter/jit/flydsl_cache/launch_gemm_xxx/yyy.pkl``,
+        ``pkg/.triton/cache/foo``);
+      * any path with a ``jit/<build|__pycache__>/...`` segment pair
+        (e.g. ``aiter/jit/build/foo.o``).
+
+    Returns False for the empty / None input so callers can pass either
+    side of a ``diff --git`` header without pre-filtering.
+
+    Note: this function deliberately does NOT use :func:`_normalize_rel_path`
+    because its ``lstrip("./")`` strips leading dots from hidden segments
+    (e.g. ``.triton/cache`` -> ``triton/cache``), which would defeat
+    segment matching for hidden JIT cache directories. We use a more
+    conservative normalization here.
+    """
+
+    if not rel_path:
+        return False
+    rel = str(rel_path).lstrip("/")
+    # Strip a single leading "./" prefix without eating literal leading dots.
+    if rel.startswith("./"):
+        rel = rel[2:]
+    if not rel:
+        return False
+    parts = PurePosixPath(rel).parts
+    for seg in parts:
+        if seg in _JIT_CACHE_PATH_SEGMENTS:
+            return True
+    for i in range(len(parts) - 1):
+        if parts[i] == "jit" and parts[i + 1] in _JIT_NESTED_BUILD_DIRS:
+            return True
+    return False
+
+
+def strip_jit_cache_sections(patch_text: str) -> tuple[str, list[str]]:
+    """Drop diff sections whose path lives inside a JIT runtime cache.
+
+    Mirrors :func:`strip_generated_helper_sections` but uses
+    :func:`is_jit_cache_artifact` as the predicate. Returns
+    ``(sanitized_patch_text, removed_paths)``.
+    """
+
+    return _strip_diff_sections(patch_text, is_jit_cache_artifact)
+
+
+def jit_cache_diff_basename_excludes() -> list[str]:
+    """Return JIT-cache directory basenames for ``diff -ruN --exclude=PATTERN``.
+
+    ``diff -ruN`` matches ``--exclude`` patterns against the BASENAME of each
+    file/directory it encounters (not the full path), so passing basenames
+    here is sufficient to exclude a JIT cache dir at any depth.
+
+    For the git-pathspec path we don't use this -- we post-strip the diff
+    output via :func:`strip_jit_cache_sections` instead, which avoids
+    fighting ``:(exclude,glob)`` pathspec quirks.
+    """
+
+    return sorted(_JIT_CACHE_PATH_SEGMENTS)
 
 
 # Conflict-marker regexes. We reject patches whose 3-way merge result contains

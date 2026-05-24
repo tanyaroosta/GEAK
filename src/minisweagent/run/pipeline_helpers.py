@@ -39,7 +39,15 @@ MAX_HARNESS_RETRIES = 2
 # Use one canonical benchmark definition everywhere. The legacy
 # GEAK_AGENT_BENCHMARK_ITERATIONS split is intentionally ignored so
 # agent-time patch testing and final verification stay apples-to-apples.
-DEFAULT_EVAL_BENCHMARK_ITERATIONS = int(os.getenv("GEAK_EVAL_BENCHMARK_ITERATIONS", "30"))
+#
+# Default raised from 30 -> 200 because 30 iters leaves measurement
+# noise at ~1-2% for sub-100us kernels, which is comparable to the
+# magnitude of typical micro-optimization wins. With 200 iters the
+# median converges to ~0.3% noise and 1.05x signals become
+# statistically meaningful. WARMUP=50 in the harness is unchanged.
+# Override via GEAK_EVAL_BENCHMARK_ITERATIONS if a kernel is so large
+# that 200 iters blow the agent budget (rare).
+DEFAULT_EVAL_BENCHMARK_ITERATIONS = int(os.getenv("GEAK_EVAL_BENCHMARK_ITERATIONS", "200"))
 DEFAULT_AGENT_BENCHMARK_ITERATIONS = DEFAULT_EVAL_BENCHMARK_ITERATIONS
 DEFAULT_PIPELINE_OUTPUT_DIR = "geak_output"
 DEFAULT_HETEROGENEOUS = False

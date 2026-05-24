@@ -28,6 +28,76 @@ def parse_gpu_ids(gpu_ids_str: str | None) -> list[int]:
     return [int(x.strip()) for x in gpu_ids_str.split(",") if x.strip()]
 
 
+def _run_full_benchmark_verification(
+    *,
+    final_repo: Path,
+    final_output_dir: Path,
+    final_gpu_ids: list[int],
+    report: dict,
+) -> None:
+    """Run FULL_BENCHMARK + PROFILE on the round's best patch and rewrite report.
+
+    Mirrors the heterogeneous orchestrator's ``post_round_evaluate`` +
+    ``merge_round_evaluation_into_final_report`` pipeline so a
+    homogeneous run produces an apples-to-apples ``verified_speedup``
+    on a clean worktree with the canonical high-iteration benchmark.
+
+    Best-effort: any failure (missing harness_path, COMMANDMENT absent,
+    patch-apply error, etc.) raises and the caller keeps the
+    agent-reported ``final_report.json`` as-is with a
+    ``verification_note``.
+    """
+    from minisweagent.run.postprocess.results import (
+        merge_round_evaluation_into_final_report,
+        post_round_evaluate,
+    )
+
+    harness_path = ""
+    harness_file = final_output_dir / "harness_path.txt"
+    if harness_file.is_file():
+        harness_path = harness_file.read_text().strip()
+        if not harness_path:
+            logger.debug("harness_path.txt is empty; PROFILE step will be skipped")
+    else:
+        logger.debug(
+            "No harness_path.txt under %s; PROFILE step will be skipped",
+            final_output_dir,
+        )
+
+    ctx: dict = {
+        "output_dir": str(final_output_dir),
+        "preprocess_dir": str(final_output_dir),
+        "repo_root": str(final_repo),
+        "harness_path": harness_path,
+        "gpu_ids": list(final_gpu_ids) or [0],
+    }
+
+    logger.info(
+        "Homogeneous: running FULL_BENCHMARK verification on best patch "
+        "(repo=%s, output_dir=%s, gpu=%s)",
+        final_repo,
+        final_output_dir,
+        ctx["gpu_ids"],
+    )
+
+    round_eval = post_round_evaluate(ctx, 1, final_output_dir)
+    if round_eval is None:
+        logger.info(
+            "FULL_BENCHMARK verification: no eligible candidates "
+            "(no best_results.json with speedup>0); leaving final_report.json untouched."
+        )
+        return
+
+    round_eval_dict = (
+        round_eval.to_dict() if hasattr(round_eval, "to_dict") else round_eval
+    )
+    merge_round_evaluation_into_final_report(ctx, final_output_dir, report, round_eval_dict)
+    logger.info(
+        "Wrote final_report.json with FULL_BENCHMARK verified speedup to %s",
+        final_output_dir / "final_report.json",
+    )
+
+
 def run_homogeneous_agent(
     config: dict,
     task_content: str,
@@ -190,6 +260,41 @@ def run_homogeneous_agent(
         report_path = final_output_dir / "final_report.json"
         report_path.write_text(json.dumps(report, indent=2, default=str))
         logger.info("Wrote final_report.json to %s", report_path)
+
+        # ── FULL_BENCHMARK verification ─────────────────────────────────
+        # The agent reports best_speedup from sub-agent benchmarks that
+        # may use warm JIT/CUDA-graph caches and small iteration counts.
+        # Run an independent FULL_BENCHMARK + PROFILE on a clean
+        # worktree (DEFAULT_EVAL_BENCHMARK_ITERATIONS, the canonical
+        # high-iter count) and rewrite final_report.json with the
+        # verified numbers. This mirrors what the heterogeneous
+        # orchestrator does via ``post_round_evaluate`` after each
+        # round. Failures must never erase the agent-reported report
+        # that was already written above.
+        if best_result and best_result.best_patch_file:
+            try:
+                _run_full_benchmark_verification(
+                    final_repo=final_repo,
+                    final_output_dir=final_output_dir,
+                    final_gpu_ids=final_gpu_ids,
+                    report=report,
+                )
+            except Exception as verify_exc:
+                logger.warning(
+                    "FULL_BENCHMARK verification failed; keeping agent-reported "
+                    "final_report.json. Reason: %s",
+                    verify_exc,
+                    exc_info=True,
+                )
+                try:
+                    fallback = dict(report)
+                    fallback["verification_note"] = (
+                        f"FULL_BENCHMARK verification skipped: "
+                        f"{type(verify_exc).__name__}: {verify_exc}"
+                    )
+                    report_path.write_text(json.dumps(fallback, indent=2, default=str))
+                except Exception:
+                    logger.debug("Could not annotate report with verification failure note.")
 
     except Exception as e:
         logger.error("Homogeneous agent failed: %s", e, exc_info=True)

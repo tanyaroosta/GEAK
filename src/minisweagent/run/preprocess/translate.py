@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -427,10 +428,77 @@ def run_translation(
     if result["translation_success"]:
         _print(f"  Translation successful in {result['translation_rounds_used']} rounds ({elapsed:.1f}s)")
 
+    # Scan for compute fallbacks in the generated code
+    if result["translation_success"] and candidate_path.exists():
+        try:
+            fb_info = _scan_compute_fallbacks(candidate_path.read_text())
+            result.update(fb_info)
+            if fb_info["compute_fallback_count"] > 0:
+                _print(f"  Compute fallbacks: {fb_info['compute_fallback_count']} "
+                       f"({', '.join(fb_info['compute_fallback_ops'])})")
+            else:
+                _print("  Compute fallbacks: 0")
+        except Exception as exc:
+            _print(f"  Warning: fallback scan failed: {exc}")
+
     # Write result metadata
     (output_dir / "translation_result.json").write_text(json.dumps(result, indent=2, default=str))
 
     return result
+
+
+_COMPUTE_OPS_RE = re.compile(
+    r"\b("
+    r"torch\.(?:mm|bmm|matmul|addmm|tanh|sigmoid|pow|sum|mean|softmax|"
+    r"relu|clamp|exp|log|sqrt|abs|sin|cos|where|einsum)"
+    r"|F\.(?:linear|conv2d|conv1d|conv3d|softmax|relu|gelu|silu|"
+    r"scaled_dot_product_attention|batch_norm|max_pool2d|avg_pool2d|"
+    r"layer_norm|leaky_relu|hardswish|mish|dropout)"
+    r"|nn\.(?:Linear|Conv2d|Conv1d|Conv3d|BatchNorm2d|MaxPool2d|"
+    r"AvgPool2d|LayerNorm|RMSNorm)\s*\("
+    r")"
+)
+
+_INIT_METHOD_RE = re.compile(r"^\s+def\s+(?:__init__|build_model)\s*\(")
+_METHOD_RE = re.compile(r"^\s+def\s+(\w+)\s*\(")
+
+
+def _scan_compute_fallbacks(code: str) -> dict:
+    """Scan generated FlyDSL code for PyTorch compute fallbacks.
+
+    Scans all methods except ``__init__`` and ``build_model`` (which
+    legitimately use PyTorch for weight extraction / setup).
+
+    Returns dict with ``compute_fallback_count`` and ``compute_fallback_ops``.
+    """
+    lines = code.splitlines()
+    in_excluded_method = False
+    in_any_method = False
+    fallback_ops: list[str] = []
+
+    for line in lines:
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+
+        method_match = _METHOD_RE.match(line)
+        if method_match:
+            method_name = method_match.group(1)
+            in_excluded_method = method_name in ("__init__", "build_model")
+            in_any_method = True
+            continue
+
+        if not in_any_method or in_excluded_method:
+            continue
+
+        for match in _COMPUTE_OPS_RE.finditer(line):
+            fallback_ops.append(match.group(0))
+
+    unique_ops = sorted(set(fallback_ops))
+    return {
+        "compute_fallback_count": len(fallback_ops),
+        "compute_fallback_ops": unique_ops,
+    }
 
 
 _NO_EQUIVALENT_OPS = frozenset(

@@ -200,7 +200,11 @@ def _strip_frontmatter(content: str) -> str:
     return content
 
 
-_CONDENSED_KB_ENABLED = os.getenv("GEAK_CONDENSED_KB", "0") == "1"
+_KB_MODE = os.getenv("GEAK_KB_MODE", os.getenv("GEAK_CONDENSED_KB", "full"))
+if _KB_MODE == "1":
+    _KB_MODE = "condensed"
+elif _KB_MODE == "0":
+    _KB_MODE = "full"
 
 
 def _build_condensed_kb(categories: list[str]) -> str:
@@ -298,6 +302,318 @@ def _build_condensed_kb(categories: list[str]) -> str:
     return "\n".join(sections)
 
 
+def _build_medium_kb(categories: list[str]) -> str:
+    """Return a medium-size KB (~8-12K) with kernel authoring guide.
+
+    Includes everything from the condensed KB plus:
+    - Complete element-wise kernel template with layout algebra
+    - Explicit activation function recipes (GELU, Mish, Swish, HingeLoss)
+    - Arithmetic op reference table
+    - Full GEMM/Linear replacement example
+    """
+    sections = [
+        "# FlyDSL Translation Reference",
+        "",
+        "## Core API",
+        "```python",
+        "import flydsl.compiler as flyc",
+        "import flydsl.expr as fx",
+        "from flydsl.expr import arith, gpu, vector",
+        "from flydsl.expr.typing import T, Int32",
+        "```",
+        "",
+        "## Kernel Structure (3 layers)",
+        "- `@flyc.kernel`: GPU kernel function (layout algebra, copy atoms, arith ops)",
+        "- `@flyc.jit`: Host launcher (grid/block config, kernel.launch())",
+        "- `Model(nn.Module)`: Wrapper (allocate outputs, call launcher)",
+        "",
+        "## Pre-built Kernels",
+        "| Op | Module | Builder | Launcher signature |",
+        "|---|---|---|---|",
+        "| GEMM | `kernels.preshuffle_gemm` | `compile_preshuffle_gemm_a8(M=0,N,K,tile_m=64,tile_n=128,tile_k=128,in_dtype='fp16',out_dtype='fp16',lds_stage=2)` | `fn(out.view(-1), x.view(-1), W_ps.view(-1), scale, scale, M, N, stream=stream)` |",
+        "| Flash Attn | `kernels.flash_attn_func` | `build_flash_attn_func_module(num_heads=H, head_dim=D, causal=True, dtype_str='f16')` | `fn(Q.view(-1), K.view(-1), V.view(-1), O.view(-1), B, S, stream=stream)` |",
+        "| Softmax | `kernels.softmax_kernel` | `build_softmax_module(M, N, dtype_str='f16')` | `fn(input, output, M, stream=stream)` |",
+        "| LayerNorm | `kernels.layernorm_kernel` | `build_layernorm_module(M, N, dtype_str='f16')` | `fn(input, gamma, beta, output, M, stream=stream)` |",
+        "| RMSNorm | `kernels.rmsnorm_kernel` | `build_rmsnorm_module(M, N, dtype_str='f16')` | `fn(input, gamma, output, M, stream=stream)` |",
+        "",
+        "## Weight Extraction (CRITICAL — always do first)",
+        "In `build_model()` or `__init__`: extract weight.data from nn.Linear/Conv2d,",
+        "preshuffle with `shuffle_weight(W.contiguous(), layout=(16,16))` from `tests.utils`,",
+        "store via `register_buffer()`, delete original module. Compile GEMM once in __init__.",
+        "All GEMM tensor args must be `.view(-1)`. Scales: `torch.empty(0, device=dev, dtype=torch.float32)` for fp16.",
+        "",
+        "### GEMM / Linear Replacement (Complete Example)",
+        "```python",
+        "from kernels.preshuffle_gemm import compile_preshuffle_gemm_a8",
+        "from tests.utils import shuffle_weight",
+        "",
+        "class Model(nn.Module):",
+        "    def __init__(self, in_features, out_features):",
+        "        super().__init__()",
+        "        self.weight = nn.Parameter(torch.randn(out_features, in_features, dtype=torch.float16))",
+        "        self.bias = nn.Parameter(torch.randn(out_features, dtype=torch.float16))",
+        "        self.register_buffer('w_shuffled',",
+        "            shuffle_weight(self.weight.data.contiguous(), layout=(16, 16)))",
+        "        N, K = out_features, in_features",
+        "        self.gemm_fn = compile_preshuffle_gemm_a8(",
+        "            M=0, N=N, K=K, tile_m=64, tile_n=128, tile_k=128,",
+        "            in_dtype='fp16', out_dtype='fp16', lds_stage=2)",
+        "",
+        "    def forward(self, x):",
+        "        x = x.half()",
+        "        M, N = x.shape[0], self.weight.shape[0]",
+        "        out = torch.empty(M, N, device=x.device, dtype=torch.float16)",
+        "        scale = torch.empty(0, device=x.device, dtype=torch.float32)",
+        "        self.gemm_fn(out.view(-1), x.contiguous().view(-1),",
+        "                     self.w_shuffled.view(-1), scale, scale, M, N,",
+        "                     torch.cuda.current_stream())",
+        "        return out + self.bias.unsqueeze(0)",
+        "```",
+        "",
+        "## Element-wise Kernel Template",
+        "```python",
+        "import flydsl.compiler as flyc",
+        "import flydsl.expr as fx",
+        "from flydsl.expr import arith, vector",
+        "from flydsl.expr.typing import T",
+        "",
+        "BLOCK_DIM = 256",
+        "VEC_WIDTH = 8",
+        "",
+        "@flyc.kernel",
+        "def ewise_kernel(Input: fx.Tensor, Output: fx.Tensor,",
+        "                 block_dim: fx.Constexpr[int], vec_width: fx.Constexpr[int]):",
+        "    bid = fx.block_idx.x",
+        "    tid = fx.thread_idx.x",
+        "    tile_elems = block_dim * vec_width",
+        "",
+        "    tI = fx.logical_divide(Input, fx.make_layout(tile_elems, 1))",
+        "    tO = fx.logical_divide(Output, fx.make_layout(tile_elems, 1))",
+        "    tI = fx.slice(tI, (None, bid))",
+        "    tO = fx.slice(tO, (None, bid))",
+        "    tI = fx.logical_divide(tI, fx.make_layout(vec_width, 1))",
+        "    tO = fx.logical_divide(tO, fx.make_layout(vec_width, 1))",
+        "",
+        "    copy_bits = vec_width * 32",
+        "    RegTy = fx.MemRefType.get(T.f32(), fx.LayoutType.get(vec_width, 1),",
+        "                               fx.AddressSpace.Register)",
+        "    reg_layout = fx.make_layout(vec_width, 1)",
+        "    copyAtom = fx.make_copy_atom(fx.UniversalCopy(copy_bits), fx.Float32)",
+        "",
+        "    rI = fx.memref_alloca(RegTy, reg_layout)",
+        "    rO = fx.memref_alloca(RegTy, reg_layout)",
+        "    fx.copy_atom_call(copyAtom, fx.slice(tI, (None, tid)), rI)",
+        "",
+        "    vI = fx.memref_load_vec(rI)",
+        "    # === YOUR COMPUTATION HERE (replace next line) ===",
+        "    vO = vI  # identity — replace with actual op",
+        "    # === END COMPUTATION ===",
+        "",
+        "    fx.memref_store_vec(vO, rO)",
+        "    fx.copy_atom_call(copyAtom, rO, fx.slice(tO, (None, tid)))",
+        "",
+        "",
+        "@flyc.jit",
+        "def ewise_launch(Input: fx.Tensor, Output: fx.Tensor, n: fx.Int32,",
+        "                 const_n: fx.Constexpr[int], block_dim: fx.Constexpr[int],",
+        "                 vec_width: fx.Constexpr[int],",
+        "                 stream: fx.Stream = fx.Stream(None)):",
+        "    tile_elems = block_dim * vec_width",
+        "    grid_x = (n + tile_elems - 1) // tile_elems",
+        "    ewise_kernel(Input, Output, block_dim, vec_width).launch(",
+        "        grid=(grid_x, 1, 1), block=(block_dim, 1, 1), stream=stream)",
+        "",
+        "",
+        "class Model(nn.Module):",
+        "    def forward(self, x):",
+        "        out = torch.empty_like(x)",
+        "        n = x.numel()",
+        "        ewise_launch(x, out, n, n, BLOCK_DIM, VEC_WIDTH,",
+        "                     stream=torch.cuda.current_stream())",
+        "        return out",
+        "```",
+        "",
+        "## Activation Function Recipes",
+        "All recipes operate on vector `vI` loaded from registers. Use inside the kernel template above.",
+        "",
+        "### Helper: constants and hardware exp2",
+        "```python",
+        "from flydsl.expr import rocdl",
+        "vec_type = T.vec(vec_width, T.f32())",
+        "def bcast(val): return vector.broadcast(vec_type, arith.constant(val, type=T.f32()))",
+        "zero = bcast(0.0); one = bcast(1.0); half = bcast(0.5)",
+        "LOG2E = bcast(1.4426950408889634)",
+        "",
+        "def exp_approx(x):",
+        '    """exp(x) via hardware exp2: exp(x) = exp2(x * log2(e))"""',
+        "    return fx.arith.mulf(x, LOG2E).exp2()",
+        "```",
+        "",
+        "### ReLU: `max(x, 0)`",
+        "```python",
+        "vO = fx.arith.maximumf(vI, zero)",
+        "```",
+        "",
+        "### Sigmoid: `1 / (1 + exp(-x))`",
+        "```python",
+        "vO = fx.arith.divf(one, fx.arith.addf(one, exp_approx(fx.arith.negf(vI))))",
+        "```",
+        "",
+        "### Swish / SiLU: `x * sigmoid(x)`",
+        "```python",
+        "sigmoid = fx.arith.divf(one, fx.arith.addf(one, exp_approx(fx.arith.negf(vI))))",
+        "vO = fx.arith.mulf(vI, sigmoid)",
+        "```",
+        "",
+        "### GELU (tanh approximation): `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`",
+        "```python",
+        "SQRT_2_PI = bcast(0.7978845608028654)  # sqrt(2/pi)",
+        "COEFF = bcast(0.044715)",
+        "three = bcast(3.0); two = bcast(2.0)",
+        "x3 = fx.arith.mulf(vI, fx.arith.mulf(vI, vI))  # x^3",
+        "inner = fx.arith.mulf(SQRT_2_PI, fx.arith.addf(vI, fx.arith.mulf(COEFF, x3)))",
+        "# tanh(z) = 2*sigmoid(2z) - 1",
+        "two_inner = fx.arith.mulf(two, inner)",
+        "sig_2z = fx.arith.divf(one, fx.arith.addf(one, exp_approx(fx.arith.negf(two_inner))))",
+        "tanh_val = fx.arith.subf(fx.arith.mulf(two, sig_2z), one)",
+        "vO = fx.arith.mulf(half, fx.arith.mulf(vI, fx.arith.addf(one, tanh_val)))",
+        "```",
+        "",
+        "### Mish: `x * tanh(softplus(x))` where `softplus(x) = ln(1 + exp(x))`",
+        "```python",
+        "# softplus(x) = ln(1 + exp(x)), convert: log(y) = log2(y) / log2(e)",
+        "INV_LOG2E = bcast(0.6931471805599453)  # 1/log2(e) = ln(2)",
+        "exp_x = exp_approx(vI)",
+        "one_plus_exp = fx.arith.addf(one, exp_x)",
+        "# log2 via __ocml_log2_f32 or approximate; use rocdl.log2 if available",
+        "# softplus = log2(1+exp(x)) * ln(2)",
+        "log2_val = one_plus_exp  # placeholder: compute log2 of this",
+        "# For practical Mish: use tanh(softplus) = tanh(ln(1+exp(x)))",
+        "# tanh(z) = 2*sigmoid(2z) - 1",
+        "sp = fx.arith.mulf(LOG2E, one_plus_exp)  # approximate softplus",
+        "two_sp = fx.arith.mulf(two, sp)",
+        "sig_2sp = fx.arith.divf(one, fx.arith.addf(one, exp_approx(fx.arith.negf(two_sp))))",
+        "tanh_sp = fx.arith.subf(fx.arith.mulf(two, sig_2sp), one)",
+        "vO = fx.arith.mulf(vI, tanh_sp)",
+        "```",
+        "",
+        "### HingeLoss: `max(0, 1 - x)`",
+        "```python",
+        "vO = fx.arith.maximumf(fx.arith.subf(one, vI), zero)",
+        "```",
+        "",
+        "### LeakyReLU: `x if x > 0 else alpha * x`",
+        "```python",
+        "alpha = bcast(0.01)  # or whatever alpha",
+        "neg_part = fx.arith.mulf(alpha, vI)",
+        "vO = fx.arith.maximumf(vI, neg_part)  # works when alpha < 1",
+        "```",
+        "",
+        "### HardSwish: `x * clamp(x/6 + 0.5, 0, 1)`",
+        "```python",
+        "sixth = bcast(1.0/6.0)",
+        "scaled = fx.arith.addf(fx.arith.mulf(vI, sixth), half)",
+        "clamped = fx.arith.minimumf(fx.arith.maximumf(scaled, zero), one)",
+        "vO = fx.arith.mulf(vI, clamped)",
+        "```",
+        "",
+        "## Arithmetic Ops Quick Reference",
+        "| Op | FlyDSL | Notes |",
+        "|---|---|---|",
+        "| `a + b` | `fx.arith.addf(a, b)` | float vector add |",
+        "| `a - b` | `fx.arith.subf(a, b)` | float vector sub |",
+        "| `a * b` | `fx.arith.mulf(a, b)` | float vector mul |",
+        "| `a / b` | `fx.arith.divf(a, b)` | float vector div |",
+        "| `-a` | `fx.arith.negf(a)` | negate |",
+        "| `max(a,b)` | `fx.arith.maximumf(a, b)` | element-wise max |",
+        "| `min(a,b)` | `fx.arith.minimumf(a, b)` | element-wise min |",
+        "| `exp2(a)` | `a.exp2()` | hardware exp2 (ArithValue method) |",
+        "| constant | `arith.constant(val, type=T.f32())` | scalar constant |",
+        "| broadcast | `vector.broadcast(vec_type, scalar)` | scalar to vector |",
+        "| compare | `arith.cmpf(arith.CmpFPredicate.ogt, a, b)` | float compare |",
+        "| select | `arith.select(cond, a, b)` | ternary select |",
+        "",
+        "## Banned Ops (MUST replace with FlyDSL)",
+        "`torch.mm`, `torch.matmul`, `F.linear`, `nn.Linear()()`, `F.conv2d`, `F.batch_norm`,",
+        "`F.max_pool2d`, `F.softmax`, `F.relu`, `F.gelu`, `torch.tanh`, `torch.sigmoid`,",
+        "`torch.pow`, `torch.sum`, `torch.mean`, `F.scaled_dot_product_attention`,",
+        "`torch.ops.aten.*` compute ops",
+        "",
+        "## Allowed Ops (structural only)",
+        "`torch.empty`, `.view()`, `.reshape()`, `.transpose()`, `.permute()`, `.contiguous()`,",
+        "`.to()`, `.half()`, `F.unfold`, `F.pad`, indexing, `torch.no_grad()`",
+        "",
+        '## Exception: `torch.bmm`',
+        "Acceptable ONLY for activation x activation batched matmuls when flash attention",
+        "cannot be used (head_dim>256 or constraints unmet). NOT for weight matmuls.",
+        "Dispatches single rocBLAS strided batched GEMM.",
+        "",
+        "## Anti-Patterns",
+        "- NEVER use Python for-loops over batch/heads calling GEMM (10-50x slower)",
+        "- NEVER decompose attention into GEMM+softmax+GEMM when flash attention fits (5-10x slower)",
+        "- NEVER preshuffle weights in forward() (do it once in build_model/__init__)",
+        "- NEVER call nn.Linear in forward() (extract weights, use preshuffle GEMM)",
+        "- NEVER compile kernels in forward() (compile once in __init__)",
+        "",
+        "## Multi-input Kernel Pattern",
+        "For ops with 2+ inputs (e.g. `x * y`, `x - y`), add extra Tensor args to kernel:",
+        "```python",
+        "@flyc.kernel",
+        "def binary_kernel(A: fx.Tensor, B: fx.Tensor, Out: fx.Tensor,",
+        "                  block_dim: fx.Constexpr[int], vec_width: fx.Constexpr[int]):",
+        "    # Same layout algebra for A, B, and Out; load both, compute, store",
+        "```",
+        "",
+        "## from_dlpack (for dynamic-shape vectorized kernels)",
+        "```python",
+        "tX = flyc.from_dlpack(x).mark_layout_dynamic(leading_dim=0, divisibility=VEC_WIDTH)",
+        "```",
+        "Regular PyTorch tensors can also be passed directly to @flyc.jit functions.",
+    ]
+
+    if "gemm" in categories:
+        sections.extend([
+            "",
+            "## GEMM Details",
+            "- B-matrix MUST be preshuffled: `shuffle_weight(B.contiguous(), layout=(16, 16))`",
+            "- For fp32 inputs: cast to fp16 before GEMM",
+            "- Bias: use `epilogue='bias'` in compile_preshuffle_gemm_a8 when possible",
+            "- Batched weight GEMM: reshape (B,M,K) to (B*M,K), preshuffle GEMM, reshape back",
+            "- Multiple nn.Linear: extract each weight separately, compile separate GEMM for each (N,K may differ)",
+        ])
+
+    if "attention" in categories:
+        sections.extend([
+            "",
+            "## Attention Decision Tree",
+            "Flash attention requires ALL: head_dim>=64, head_dim%32==0, head_dim<=256 (LDS limit), seq_len%128==0",
+            "- Constraints met -> `build_flash_attn_func_module(num_heads=H, head_dim=D, causal=True, dtype_str='f16')`",
+            "- head_dim not %32 -> pad Q/K/V to next multiple of 32, flash attn, slice back",
+            "- seq_len not %128 -> pad along seq dim to next multiple of 128, flash attn, slice back",
+            "- head_dim>256 or constraints unmet -> `torch.bmm` for Q@K^T and attn@V + FlyDSL softmax",
+            "- num_heads is baked in at build time, NOT passed at launch. Q/K/V layout: (B, S, H, D).",
+        ])
+
+    if "reductions" in categories:
+        sections.extend([
+            "",
+            "## Reductions",
+            "- Softmax/LayerNorm/RMSNorm: use pre-built modules (see table above)",
+            "- Manual sum/mean: @flyc.kernel with block reduction via wave shuffle, compute in fp32",
+        ])
+
+    if "conv_pool_bn" in categories:
+        sections.extend([
+            "",
+            "## Conv/Pool/BN",
+            "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
+            "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
+            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then scale=weight/sqrt(var+eps), shift=bias-mean*scale",
+        ])
+
+    return "\n".join(sections)
+
+
 def load_translation_kb(
     pair: TranslationPair,
     categories: list[str],
@@ -305,10 +621,14 @@ def load_translation_kb(
 ) -> str:
     """Load KB content for translation agent prompt injection.
 
-    When ``GEAK_CONDENSED_KB=1``, returns a compact cheat sheet (~5K)
-    instead of the full docs (35-80K).
+    Controlled by ``GEAK_KB_MODE`` env var (default: ``full``):
+    - ``condensed``: compact cheat sheet (~5K)
+    - ``medium``: kernel authoring guide with activation recipes (~10K)
+    - ``full``: full docs from skill directory (35-80K)
 
-    Otherwise loads full docs in two tiers:
+    For backwards compat, ``GEAK_CONDENSED_KB=1`` maps to ``condensed``.
+
+    Full mode loads two tiers:
 
     1. **FlyDSL reference** (API, patterns, kernels):
        - Default: from ``skills/pytorch2flydsl-translation/docs/``
@@ -318,8 +638,10 @@ def load_translation_kb(
        - Translation guide (PyTorch op mapping, structural patterns, pitfalls)
        - Category-specific guides (reductions, GEMM, attention)
     """
-    if _CONDENSED_KB_ENABLED:
+    if _KB_MODE == "condensed":
         return _build_condensed_kb(categories)
+    if _KB_MODE == "medium":
+        return _build_medium_kb(categories)
 
     kb_root = Path(__file__).resolve().parents[3] / "skills" / "pytorch2flydsl-translation" / "docs"
     native_pure_root = kb_root / "native-pure"

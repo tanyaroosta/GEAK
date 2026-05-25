@@ -226,30 +226,8 @@ def run_translation(
         _print(f"  [red]{msg}[/red]" if console else f"  ERROR: {msg}")
         return result
 
-    # -- Resolve FlyDSL installation path for the agent prompt --
-    flydsl_install_path = None
-    for _candidate_root in [
-        flydsl_repo,
-        repo_root,
-        repo_root.parent,
-        Path(os.environ.get("FLYDSL_HOME", "")) if os.environ.get("FLYDSL_HOME") else None,
-        Path("/workspace/FlyDSL"),
-    ]:
-        if _candidate_root and (_candidate_root / "build-fly" / "python_packages").is_dir():
-            flydsl_install_path = _candidate_root
-            break
-
     # -- Build task prompt --
     source_code = kernel_path.read_text()
-    env_hint = ""
-    if flydsl_install_path:
-        env_hint = (
-            f"\n## Environment\n"
-            f"- FlyDSL is installed at: {flydsl_install_path}\n"
-            f"- Pre-built kernels: `{flydsl_install_path / 'build-fly' / 'python_packages' / 'flydsl' / 'kernels'}`\n"
-            f"- Example kernels: `{flydsl_install_path / 'tests'}`\n"
-            f"- Do NOT search the filesystem for FlyDSL files. Use these paths directly.\n"
-        )
     task = (
         f"Translate the following PyTorch kernel to FlyDSL.\n\n"
         f"## Source kernel ({kernel_path.name})\n"
@@ -260,7 +238,6 @@ def run_translation(
         f"- Use the FlyDSL API described in the knowledge base below.\n"
         f"- The test harness is at: {harness_path}\n"
         f"- Run correctness checks with: `python {harness_path} {pair.harness_candidate_flag} {candidate_path}`\n"
-        f"{env_hint}"
     )
 
     # -- Resolve self-review flags (env vars override TranslationPair defaults) --

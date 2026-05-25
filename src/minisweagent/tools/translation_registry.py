@@ -91,6 +91,7 @@ _CATEGORY_PATTERNS: dict[str, list[str]] = {
         r"multi_head_attention",
         r"flash_attn",
         r"\w\s+@\s+\w.*transpose",
+        r"torch\.bmm\b",
     ],
     "reductions": [
         r"torch\.sum\b",
@@ -117,19 +118,30 @@ _CATEGORY_PATTERNS: dict[str, list[str]] = {
 }
 
 
+_FILENAME_CATEGORY_PATTERNS: dict[str, list[str]] = {
+    "attention": [r"(?i)attention"],
+    "gemm": [r"(?i)gemm|matmul"],
+    "conv_pool_bn": [r"(?i)conv[123]d|pool|batchnorm"],
+}
+
+
 def detect_kernel_categories(source_path: Path) -> list[str]:
-    """Detect kernel categories by pattern matching the source file."""
+    """Detect kernel categories by pattern matching the source file and filename."""
     try:
         text = source_path.read_text(errors="replace")
     except OSError:
         return []
-    categories: list[str] = []
+    categories: set[str] = set()
     for cat, patterns in _CATEGORY_PATTERNS.items():
         if any(re.search(p, text) for p in patterns):
-            categories.append(cat)
+            categories.add(cat)
+    stem = source_path.stem
+    for cat, patterns in _FILENAME_CATEGORY_PATTERNS.items():
+        if any(re.search(p, stem) for p in patterns):
+            categories.add(cat)
     if "attention" in categories and "reductions" not in categories:
-        categories.append("reductions")
-    return categories
+        categories.add("reductions")
+    return list(categories)
 
 
 # ---------------------------------------------------------------------------

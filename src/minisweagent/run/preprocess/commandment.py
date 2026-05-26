@@ -42,6 +42,7 @@ from __future__ import annotations
 # pulling in the full minisweagent.tools package (whose __init__.py imports
 # heavy dependencies like typer via strategy_manager).
 import re
+import site
 from pathlib import Path
 
 from minisweagent.run.preprocess.validate_commandment import (
@@ -50,6 +51,116 @@ from minisweagent.run.preprocess.validate_commandment import (
 )
 
 _MAX_FIX_RETRIES = 3
+
+# Path to the package-overlay shell helper, shipped alongside this module.
+_OVERLAY_SCRIPT_PATH = Path(__file__).parent / "scripts" / "_geak_pkg_overlay.sh"
+
+
+def _detect_installed_package(
+    kernel_path: str | Path,
+    repo_root: str | Path | None = None,
+) -> tuple[str, str, str] | None:
+    """Detect if *kernel_path* lives inside an installed Python package.
+
+    Returns ``(pkg_name, pkg_install_dir, rel_path_within_pkg)`` or *None*.
+
+    *repo_root* is the root of the repository being optimized.  If the
+    kernel lives **inside** *repo_root*, it is part of the repo itself
+    (handled by the normal worktree mechanism) and is NOT treated as an
+    installed package -- returns *None*.
+
+    Detection strategy (applied only to kernels **outside** repo_root):
+
+    1. Check whether the resolved path falls under any ``site-packages``
+       directory known to the running interpreter.
+    2. Walk upward from the kernel file looking for the topmost contiguous
+       ``__init__.py``-bearing ancestor.  This identifies source-installed
+       packages that live outside ``site-packages``
+       (e.g. ``/sgl-workspace/aiter/aiter/ops/hip/foo.py``).
+    """
+    resolved = Path(kernel_path).resolve()
+
+    # If kernel is inside the repo being optimized, the normal worktree
+    # mechanism handles it -- no overlay needed.
+    if repo_root is not None:
+        repo_root_resolved = Path(repo_root).resolve()
+        try:
+            if resolved.is_relative_to(repo_root_resolved):
+                return None
+        except (TypeError, ValueError):
+            pass
+
+    # --- Method 1: site-packages ---
+    sp_dirs: list[str] = []
+    try:
+        sp_dirs.extend(site.getsitepackages())
+    except AttributeError:
+        pass
+    try:
+        sp_dirs.append(site.getusersitepackages())
+    except AttributeError:
+        pass
+    for sp in sp_dirs:
+        sp_path = Path(sp)
+        try:
+            if resolved.is_relative_to(sp_path):
+                rel = resolved.relative_to(sp_path)
+                pkg_name = rel.parts[0]
+                pkg_dir = str(sp_path / pkg_name)
+                inner_rel = str(Path(*rel.parts[1:]))
+                return (pkg_name, pkg_dir, inner_rel)
+        except (TypeError, ValueError):
+            continue
+
+    # --- Method 2: walk up looking for the topmost __init__.py chain ---
+    # e.g.  /workspace/ROCm_aiter/aiter/ops/hip/foo.py
+    #   -> finds /workspace/ROCm_aiter/aiter/ as the package root
+    #
+    # Guard: only applies when the kernel is outside repo_root (checked
+    # above).  If repo_root was not provided, we SKIP this heuristic
+    # entirely to avoid false positives on repo-internal packages.
+    if repo_root is None:
+        return None
+
+    parts = resolved.parts
+    pkg_root: Path | None = None
+    for i in range(len(parts) - 1, 0, -1):
+        candidate = Path(*parts[:i])
+        if (candidate / "__init__.py").exists():
+            pkg_root = candidate
+        else:
+            # Stop at the first gap -- everything above is not a package.
+            if pkg_root is not None:
+                break
+
+    if pkg_root is not None:
+        pkg_name = pkg_root.name
+        pkg_dir = str(pkg_root)
+        try:
+            inner_rel = str(resolved.relative_to(pkg_root))
+        except ValueError:
+            inner_rel = resolved.name
+        return (pkg_name, pkg_dir, inner_rel)
+
+    return None
+
+
+def _jit_isolation_block() -> str:
+    """Return shell commands that redirect JIT caches into the worktree.
+
+    Injected into every COMMANDMENT SETUP section so that parallel
+    slots never share a JIT cache directory, regardless of whether the
+    package-overlay mechanism is active.
+    """
+    return (
+        "# -- GEAK JIT cache isolation --\n"
+        "export AITER_JIT_DIR=${GEAK_WORK_DIR}/.geak_jit_cache\n"
+        "export TORCH_EXTENSIONS_DIR=${GEAK_WORK_DIR}/.geak_torch_ext\n"
+        "export TRITON_CACHE_DIR=${GEAK_WORK_DIR}/.geak_triton_cache\n"
+        "export PYTORCH_KERNEL_CACHE_PATH=${GEAK_WORK_DIR}/.geak_pt_kernel_cache\n"
+        "mkdir -p ${GEAK_WORK_DIR}/.geak_jit_cache ${GEAK_WORK_DIR}/.geak_torch_ext "
+        "${GEAK_WORK_DIR}/.geak_triton_cache ${GEAK_WORK_DIR}/.geak_pt_kernel_cache"
+    )
 
 
 def generate_commandment(
@@ -62,6 +173,9 @@ def generate_commandment(
     warmup_runs: int = 2,
     profile_replays: int = 5,
     kernel_language: str = "python",
+    installed_pkg_name: str | None = None,
+    installed_pkg_dir: str | None = None,
+    overlay_replace_files: list[str] | None = None,
 ) -> str:
     """Generate a valid COMMANDMENT.md and return its content.
 
@@ -84,6 +198,16 @@ def generate_commandment(
         profile_replays: Number of replay passes for ``kernel-profile``.
         kernel_language: ``"python"``, ``"cpp"``, ``"hip"``, or ``"asm"``.  When
             ``"cpp"`` or ``"hip"``, SETUP includes a build step and JIT cache isolation.
+        installed_pkg_name: Package name (e.g. ``"aiter"``) when the kernel
+            lives inside an installed Python package.  Activates the
+            symlink-based overlay mechanism.
+        installed_pkg_dir: Absolute path to the installed package directory
+            (e.g. ``"/opt/venv/lib/python3.12/site-packages/aiter"``).
+            Required when *installed_pkg_name* is set.
+        overlay_replace_files: Relative paths (within the package) of files
+            the agent will modify (e.g. ``["ops/hip/custom_all_reduce.py"]``).
+            These files are copied from ``${GEAK_WORK_DIR}`` into the
+            overlay, replacing the symlinks to the original.
 
     Returns:
         The content of a valid COMMANDMENT.md as a string.
@@ -105,7 +229,18 @@ def generate_commandment(
         except ValueError:
             inner_kernel_relpath = kernel_path.name
 
-    if inner_kernel:
+    if installed_pkg_name and installed_pkg_dir:
+        content = _generate_overlay_kernel(
+            kernel_path=kernel_path,
+            harness_path=harness_path,
+            repo_root=repo_root,
+            pkg_name=installed_pkg_name,
+            pkg_dir=installed_pkg_dir,
+            replace_files=overlay_replace_files or [],
+            warmup_runs=warmup_runs,
+            profile_replays=profile_replays,
+        )
+    elif inner_kernel:
         content = _generate_inner_kernel(
             kernel_path=kernel_path,
             harness_path=harness_path,
@@ -174,29 +309,113 @@ def _generate_simple(
         warmup_runs,
     )
 
+    jit_block = _jit_isolation_block()
+
     if kernel_language in ("cpp", "hip"):
         build_cmd = _detect_build_command(repo_root)
         setup_section = (
-            "rm -rf ${GEAK_WORK_DIR}/.aiter_jit\n" + build_cmd + "\n"
-            "printf '#!/bin/bash\\nexport PYTHONPATH=%s:%s:${PYTHONPATH}\\n"
+            build_cmd + "\n"
+            + jit_block + "\n"
+            "printf '#!/bin/bash\\nexport PYTHONPATH=%s/_geak_overlay:%s:%s:${PYTHONPATH}\\n"
             "export HIP_VISIBLE_DEVICES=%s\\n"
-            "export AITER_JIT_DIR=%s/.aiter_jit\\n"
+            "export AITER_JIT_DIR=%s/.geak_jit_cache\\n"
+            "export TORCH_EXTENSIONS_DIR=%s/.geak_torch_ext\\n"
+            "export TRITON_CACHE_DIR=%s/.geak_triton_cache\\n"
+            "export PYTORCH_KERNEL_CACHE_PATH=%s/.geak_pt_kernel_cache\\n"
             'cd "%s" && exec python3 "$@"\\n\' '
-            '"${GEAK_WORK_DIR}" "${GEAK_REPO_ROOT}" "${GEAK_GPU_DEVICE}" "${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" '
+            '"${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" "${GEAK_REPO_ROOT}" "${GEAK_GPU_DEVICE}" '
+            '"${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" '
             "> ${GEAK_WORK_DIR}/run.sh && chmod +x ${GEAK_WORK_DIR}/run.sh"
         )
     else:
         setup_section = (
-            "printf '#!/bin/bash\\nexport PYTHONPATH=%s:%s:${PYTHONPATH}\\n"
+            jit_block + "\n"
+            "printf '#!/bin/bash\\nexport PYTHONPATH=%s/_geak_overlay:%s:%s:${PYTHONPATH}\\n"
             "export HIP_VISIBLE_DEVICES=%s\\n"
+            "export AITER_JIT_DIR=%s/.geak_jit_cache\\n"
+            "export TORCH_EXTENSIONS_DIR=%s/.geak_torch_ext\\n"
+            "export TRITON_CACHE_DIR=%s/.geak_triton_cache\\n"
+            "export PYTORCH_KERNEL_CACHE_PATH=%s/.geak_pt_kernel_cache\\n"
             'cd "%s" && exec python3 "$@"\\n\' '
-            '"${GEAK_WORK_DIR}" "${GEAK_REPO_ROOT}" "${GEAK_GPU_DEVICE}" "${GEAK_WORK_DIR}" '
+            '"${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" "${GEAK_REPO_ROOT}" "${GEAK_GPU_DEVICE}" '
+            '"${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" '
             "> ${GEAK_WORK_DIR}/run.sh && chmod +x ${GEAK_WORK_DIR}/run.sh"
         )
 
     return f"""\
 ## SETUP
 {setup_section}
+
+## CORRECTNESS
+${{GEAK_WORK_DIR}}/run.sh {harness_abs} --correctness
+
+## PROFILE
+{warmup_block}
+kernel-profile "${{GEAK_WORK_DIR}}/run.sh {harness_abs} --profile" --gpu-devices ${{GEAK_GPU_DEVICE}} --replays {profile_replays} --json -o ${{GEAK_WORK_DIR}}/profile.json
+
+## BENCHMARK
+${{GEAK_WORK_DIR}}/run.sh {harness_abs} --full-benchmark ${{GEAK_BENCHMARK_EXTRA_ARGS:-}}
+
+## FULL_BENCHMARK
+${{GEAK_WORK_DIR}}/run.sh {harness_abs} --full-benchmark ${{GEAK_BENCHMARK_EXTRA_ARGS:-}}
+"""
+
+
+def _generate_overlay_kernel(
+    kernel_path: Path,
+    harness_path: Path,
+    repo_root: Path,
+    pkg_name: str,
+    pkg_dir: str,
+    replace_files: list[str],
+    warmup_runs: int,
+    profile_replays: int,
+) -> str:
+    """Generate COMMANDMENT for a kernel inside an installed Python package.
+
+    Uses the symlink-based overlay mechanism: the SETUP section sources
+    ``_geak_pkg_overlay.sh`` and calls ``_geak_overlay_pkg`` to create a
+    symlink mirror of the installed package inside ``${GEAK_WORK_DIR}``,
+    then replaces the specific files being optimized with real copies.
+
+    Each worktree/eval slot gets its own overlay, so parallel agents
+    never conflict and the original installation is never modified.
+    """
+    harness_abs = str(harness_path.resolve())
+    overlay_script = str(_OVERLAY_SCRIPT_PATH.resolve())
+    replace_args = " ".join(f'"{f}"' for f in replace_files) if replace_files else ""
+
+    warmup_block = _warmup_block(
+        f"${{GEAK_WORK_DIR}}/run.sh {harness_abs} --profile > /dev/null 2>&1 || true",
+        warmup_runs,
+    )
+
+    jit_block = _jit_isolation_block()
+
+    setup_lines = [
+        f'source "{overlay_script}"',
+        f'_geak_overlay_pkg "{pkg_name}" "{pkg_dir}" {replace_args}',
+        "_geak_isolate_jit_cache",
+        jit_block,
+        (
+            "printf '#!/bin/bash\\nexport PYTHONPATH=%s/_geak_overlay:%s:%s:${PYTHONPATH}\\n"
+            "export HIP_VISIBLE_DEVICES=%s\\n"
+            "export AITER_JIT_DIR=%s/.geak_jit_cache\\n"
+            "export TORCH_EXTENSIONS_DIR=%s/.geak_torch_ext\\n"
+            "export TRITON_CACHE_DIR=%s/.geak_triton_cache\\n"
+            "export PYTORCH_KERNEL_CACHE_PATH=%s/.geak_pt_kernel_cache\\n"
+            'cd "%s" && exec python3 "$@"\\n\' '
+            '"${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" "${GEAK_REPO_ROOT}" "${GEAK_GPU_DEVICE}" '
+            '"${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" '
+            "> ${GEAK_WORK_DIR}/run.sh && chmod +x ${GEAK_WORK_DIR}/run.sh"
+        ),
+    ]
+
+    setup_block = "\n".join(setup_lines)
+
+    return f"""\
+## SETUP
+{setup_block}
 
 ## CORRECTNESS
 ${{GEAK_WORK_DIR}}/run.sh {harness_abs} --correctness
@@ -342,6 +561,9 @@ def generate_commandment_from_commands(
     *,
     warmup_runs: int = 2,
     profile_replays: int = 5,
+    installed_pkg_name: str | None = None,
+    installed_pkg_dir: str | None = None,
+    overlay_replace_files: list[str] | None = None,
 ) -> str:
     """Generate a valid COMMANDMENT.md from explicit compile/correctness/performance commands.
 
@@ -380,13 +602,27 @@ def generate_commandment_from_commands(
 
     # SETUP: compile step (cd to workdir first)
     setup_parts = []
+    # Overlay for installed-package kernels
+    if installed_pkg_name and installed_pkg_dir:
+        replace_args = " ".join(f'"{f}"' for f in (overlay_replace_files or []))
+        setup_parts.append(f'source "{_OVERLAY_SCRIPT_PATH}"')
+        setup_parts.append(
+            f'_geak_overlay_pkg "{installed_pkg_name}" "{installed_pkg_dir}" {replace_args}'
+        )
+        setup_parts.append("_geak_isolate_jit_cache")
+        pp_prefix = "${GEAK_WORK_DIR}/_geak_overlay:"
+    else:
+        pp_prefix = ""
     setup_parts.append(
-        "printf '#!/bin/bash\\nexport PYTHONPATH=%s:%s:${PYTHONPATH}\\n"
+        f"printf '#!/bin/bash\\nexport PYTHONPATH={pp_prefix}%s:%s:${{PYTHONPATH}}\\n"
         "export HIP_VISIBLE_DEVICES=%s\\n"
         'exec "$@"\\n\' '
         '"${GEAK_WORK_DIR}" "${GEAK_REPO_ROOT}" "${GEAK_GPU_DEVICE}" '
         "> ${GEAK_WORK_DIR}/run.sh && chmod +x ${GEAK_WORK_DIR}/run.sh"
     )
+    # JIT cache isolation (even without overlay)
+    if not (installed_pkg_name and installed_pkg_dir):
+        setup_parts.append(_jit_isolation_block())
     if compile_cmd:
         setup_parts.append(f"cd ${{GEAK_WORK_DIR}} && {compile_cmd}")
     setup_section = "\n".join(setup_parts)

@@ -235,7 +235,10 @@ def build_eval_env(
             harness_path,
             iters,
         )
-    pp_parts = [str(work_dir), repo_root]
+    # Overlay directory takes highest priority so that symlink-based package
+    # overlays created by _geak_overlay_pkg shadow the original installation.
+    overlay_dir = str(Path(work_dir) / "_geak_overlay")
+    pp_parts = [overlay_dir, str(work_dir), repo_root]
     if "/tests/" in harness_path:
         try:
             hp = Path(harness_path).resolve()
@@ -246,6 +249,14 @@ def build_eval_env(
             pass
     pp_parts.append(env.get("PYTHONPATH", ""))
     env["PYTHONPATH"] = ":".join(p for p in pp_parts if p)
+    # Isolate JIT caches into the eval work_dir so parallel evaluations
+    # do not stomp on each other or on the original package installation.
+    wd = str(work_dir)
+    env.setdefault("AITER_JIT_DIR", f"{wd}/.geak_jit_cache")
+    env.setdefault("TORCH_EXTENSIONS_DIR", f"{wd}/.geak_torch_ext")
+    env.setdefault("TRITON_CACHE_DIR", f"{wd}/.geak_triton_cache")
+    env.setdefault("PYTORCH_KERNEL_CACHE_PATH", f"{wd}/.geak_pt_kernel_cache")
+
     alloc_conf = env.get("PYTORCH_CUDA_ALLOC_CONF", "")
     if "expandable_segments" in alloc_conf:
         logger.debug("build_eval_env: removing PYTORCH_CUDA_ALLOC_CONF with expandable_segments.")

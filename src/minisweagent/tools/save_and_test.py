@@ -1186,6 +1186,14 @@ class SaveAndTestTool:
         if not patch_content.strip() and patch_path.exists() and patch_path.stat().st_size > 0:
             return
         patch_path.write_text(patch_content)
+        # Copy overlay map alongside the patch so finalize_apply can remap
+        # worktree-relative paths to package-relative paths when applying
+        # patches from installed-package kernel optimizations.
+        overlay_map = Path(self.context.cwd) / "_geak_overlay_map.json"
+        if overlay_map.is_file():
+            dst = output_dir / "_geak_overlay_map.json"
+            if not dst.exists():
+                shutil.copy2(str(overlay_map), str(dst))
 
     def _save_test_output(self, patch_name: str, test_output: str):
         output_dir = Path(self.context.patch_output_dir)

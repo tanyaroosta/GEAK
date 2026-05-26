@@ -8,16 +8,25 @@ evaluation when they leak into patch capture.
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 import subprocess
 from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
+
+logger = logging.getLogger(__name__)
 
 _ROOT_GENERATED_DIRS = {
     "build",
     "build_harness",
     ".aiter_jit",
     "_eval_worktree",
+    "_geak_overlay",
+    ".geak_jit_cache",
+    ".geak_torch_ext",
+    ".geak_triton_cache",
+    ".geak_pt_kernel_cache",
 }
 
 _ROOT_GENERATED_FILES = {
@@ -30,6 +39,7 @@ _ROOT_GENERATED_FILES = {
     "Makefile",
     "_geak_eval_cmd.sh",
     "_geak_harness",
+    "_geak_overlay_map.json",
     "baseline_metrics.json",
     "profile.json",
 }
@@ -96,6 +106,11 @@ def generated_helper_excludes(cwd: Path | None = None) -> list[str]:
         "build_harness",
         ".aiter_jit",
         "_eval_worktree",
+        "_geak_overlay",
+        ".geak_jit_cache",
+        ".geak_torch_ext",
+        ".geak_triton_cache",
+        ".geak_pt_kernel_cache",
         "test_harness.py",
         "test_harness_*.py",
         "test_harness_*.cpp",
@@ -466,3 +481,79 @@ def apply_patch_with_generated_helper_fallback(
     if three_way is not None:
         return three_way, removed_paths
     return retry, removed_paths
+
+
+# ---------------------------------------------------------------------------
+# Overlay patch remapping
+# ---------------------------------------------------------------------------
+
+# Regex matching "diff --git a/<path> b/<path>" header lines.
+_DIFF_GIT_HEADER_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$")
+# Regex matching "--- a/<path>" or "+++ b/<path>" context lines.
+_DIFF_AB_LINE_RE = re.compile(r"^(---|\+\+\+) ([ab])/(.+?)(\s*)$")
+
+
+def load_overlay_map(work_dir: str | Path) -> dict[str, str] | None:
+    """Load the overlay path map written by ``_geak_overlay_pkg``.
+
+    Returns the ``file_map`` dict (worktree-relative filename →
+    package-relative path), or *None* if no map file exists.
+    """
+    map_file = Path(work_dir) / "_geak_overlay_map.json"
+    if not map_file.is_file():
+        return None
+    try:
+        data = json.loads(map_file.read_text(encoding="utf-8"))
+        return data.get("file_map")
+    except (json.JSONDecodeError, OSError) as exc:
+        logger.debug("load_overlay_map: failed to read %s: %s", map_file, exc)
+        return None
+
+
+def remap_overlay_patch(
+    patch_text: str,
+    file_map: dict[str, str],
+) -> str:
+    """Rewrite patch paths using the overlay file map.
+
+    Transforms a patch captured in a GEAK worktree (where the kernel lives
+    at the worktree root, e.g. ``reduce.py``) into one that can be applied
+    to the original package source repository (e.g.
+    ``aiter/ops/hip/reduce.py``).
+
+    ``file_map`` maps worktree-relative filenames to their canonical
+    package-relative paths::
+
+        {"reduce.py": "aiter/ops/hip/reduce.py",
+         "ops/hip/reduce.py": "aiter/ops/hip/reduce.py"}
+
+    Paths not in the map are left unchanged (they belong to the repo being
+    optimized, not to an overlaid package).
+    """
+    if not patch_text or not file_map:
+        return patch_text
+
+    out_lines: list[str] = []
+    for line in patch_text.splitlines(keepends=True):
+        # Rewrite "diff --git a/X b/X" headers
+        m = _DIFF_GIT_HEADER_RE.match(line.rstrip("\n"))
+        if m:
+            a_path, b_path = m.group(1), m.group(2)
+            new_a = file_map.get(a_path, a_path)
+            new_b = file_map.get(b_path, b_path)
+            out_lines.append(f"diff --git a/{new_a} b/{new_b}\n")
+            continue
+
+        # Rewrite "--- a/X" / "+++ b/X" lines
+        m2 = _DIFF_AB_LINE_RE.match(line.rstrip("\n"))
+        if m2:
+            prefix = m2.group(1)  # --- or +++
+            side = m2.group(2)    # a or b
+            path = m2.group(3)
+            new_path = file_map.get(path, path)
+            out_lines.append(f"{prefix} {side}/{new_path}\n")
+            continue
+
+        out_lines.append(line)
+
+    return "".join(out_lines)

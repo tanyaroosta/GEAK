@@ -150,15 +150,19 @@ def validate_commandment(content: str, *, harness_path: str | None = None) -> di
         if not current_section or current_section not in REQUIRED_SECTIONS:
             continue
 
-        # Check command lines for shell built-ins
-        for builtin in SHELL_BUILTINS:
-            if re.match(rf"^{re.escape(builtin)}\s", stripped):
-                errors.append(
-                    f"Command starts with shell built-in '{builtin}': {stripped!r}. "
-                    f"rocprofv3 uses os.execvpe() and cannot execute shell built-ins. "
-                    f"Use absolute paths instead, or wrap the command in: "
-                    f'bash -c "{stripped}"'
-                )
+        # Check command lines for shell built-ins.
+        # SETUP is exempt because it always runs inside a bash script
+        # (see dispatch.py:_commandment_test_command), so builtins like
+        # ``source``, ``export``, and ``cd`` are valid there.
+        if current_section != "SETUP":
+            for builtin in SHELL_BUILTINS:
+                if re.match(rf"^{re.escape(builtin)}\s", stripped):
+                    errors.append(
+                        f"Command starts with shell built-in '{builtin}': {stripped!r}. "
+                        f"rocprofv3 uses os.execvpe() and cannot execute shell built-ins. "
+                        f"Use absolute paths instead, or wrap the command in: "
+                        f'bash -c "{stripped}"'
+                    )
 
         # Check for inline env var prefixes (VAR=value command ...)
         # These work in a shell but NOT with os.execvpe() used by rocprofv3

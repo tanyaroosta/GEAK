@@ -33,6 +33,8 @@ from pathlib import Path
 from minisweagent.agents.parallel_agent import BestPatchResult
 from minisweagent.run.utils.generated_artifacts import (
     apply_patch_with_generated_helper_fallback,
+    load_overlay_map,
+    remap_overlay_patch,
     strip_generated_helper_sections,
 )
 from minisweagent.run.utils.git_safe_env import get_git_safe_env
@@ -405,11 +407,14 @@ def _try_stash_apply_pop(
 
 
 def _apply_patch_to_repo(patch_path: Path, repo: Path) -> tuple[bool, str | None]:
-    """Apply ``patch_path`` to ``repo`` with a 3-step fallback chain.
+    """Apply ``patch_path`` to ``repo`` with a 4-step fallback chain.
 
     1. Direct ``git apply`` (works even on dirty repos if no conflicts).
     2. ``git stash`` -> apply -> ``git stash pop`` (isolates dirty changes).
     3. Filter patch to only files existing in repo, then apply.
+    4. Overlay path remap: if a ``_geak_overlay_map.json`` is found next to
+       the patch, remap worktree-relative paths to package-relative paths
+       (e.g. ``reduce.py`` -> ``aiter/ops/hip/reduce.py``) and retry.
 
     Returns ``(success, reason-on-failure)``.
     """
@@ -457,6 +462,38 @@ def _apply_patch_to_repo(patch_path: Path, repo: Path) -> tuple[bool, str | None
                 repo,
             )
             return True, None
+
+    # --- Attempt 4: overlay path remap ---
+    # When optimizing a kernel from an installed package (aiter, torch, etc.),
+    # the patch has worktree-relative paths (e.g. "reduce.py") but the target
+    # repo expects package-relative paths (e.g. "aiter/ops/hip/reduce.py").
+    # Look for _geak_overlay_map.json alongside the patch file to remap.
+    overlay_map = load_overlay_map(patch_path.parent)
+    if overlay_map:
+        remapped = remap_overlay_patch(patch_text, overlay_map)
+        if remapped != patch_text:
+            logger.info("[geak apply] Trying overlay-remapped patch paths...")
+            remap_result, _ = apply_patch_with_generated_helper_fallback(
+                patch_text=remapped,
+                cwd=repo,
+                env=env,
+            )
+            if remap_result.returncode == 0:
+                logger.info(
+                    "[geak apply] Applied %s to %s (overlay path remap)",
+                    patch_path.name,
+                    repo,
+                )
+                return True, None
+            # Also try stash + remapped
+            remap_stash = _try_stash_apply_pop(remapped, repo, env)
+            if remap_stash is not None:
+                logger.info(
+                    "[geak apply] Applied %s to %s (overlay remap + stash)",
+                    patch_path.name,
+                    repo,
+                )
+                return True, None
 
     # --- All attempts failed ---
     logger.warning(

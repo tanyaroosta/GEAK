@@ -114,7 +114,9 @@ def _substitute_mode_flag(cmd: str, target_mode: str) -> str:
     Three cases:
     1. *cmd* already has the right flag → return unchanged.
     2. *cmd* has a different known flag → replace it.
-    3. *cmd* has no known flag at all → return unchanged (safe fallback).
+    3. *cmd* has no known flag at all → append the flag.
+       The command may be shell-quoted (e.g. run.sh '…'), so the flag
+       is inserted before a trailing single-quote when present.
     """
     dst_flag = _MODE_TO_FLAG.get(target_mode)
     if not dst_flag:
@@ -124,7 +126,13 @@ def _substitute_mode_flag(cmd: str, target_mode: str) -> str:
     for other_mode, other_flag in _MODE_TO_FLAG.items():
         if other_mode != target_mode and other_flag in cmd:
             return cmd.replace(other_flag, dst_flag)
-    return cmd
+    # Case 3: no known flag found — append the target flag.
+    # When the command is wrapped in single quotes (e.g. from shlex.quote),
+    # insert the flag before the closing quote so it stays inside the shell
+    # argument.
+    if cmd.endswith("'"):
+        return cmd[:-1] + " " + dst_flag + "'"
+    return cmd + " " + dst_flag
 
 
 _DEFAULT_PROFILE_REPLAYS = 5

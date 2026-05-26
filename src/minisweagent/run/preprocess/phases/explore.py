@@ -152,13 +152,30 @@ class ExplorePhase(Phase):
         # from language-specific config or baseline metrics.)
         profile_replays = 3
 
+        # Detect if the kernel lives inside an installed Python package
+        # (e.g. site-packages/aiter or /sgl-workspace/aiter).  When true,
+        # the overlay mechanism is activated so that `import <pkg>` picks up
+        # the worktree's modified copy rather than the original install.
+        pkg_info: tuple[str, str, str] | None = None
+        try:
+            from minisweagent.run.preprocess.commandment import _detect_installed_package
+
+            pkg_info = _detect_installed_package(ctx.kernel_path, repo_root=ctx.repo_root)
+            if pkg_info:
+                logger.info(
+                    "  Detected installed package: %s (dir=%s, rel=%s)",
+                    pkg_info[0], pkg_info[1], pkg_info[2],
+                )
+        except Exception:
+            logger.debug("_detect_installed_package failed", exc_info=True)
+
         commandment: str | None = _try_jinja_render(
             ctx=ctx,
             correctness_cmd=correctness_cmd,
             perf_cmd=perf_cmd,
             compile_cmd=None,
             harness_path=harness_path,
-            inner_kernel=False,  # TODO: detect from kernel content; legacy does this too
+            inner_kernel=False,
             profile_replays=profile_replays,
         )
 
@@ -173,12 +190,20 @@ class ExplorePhase(Phase):
                     generate_commandment_from_commands,
                 )
 
+                eval_overlay_kwargs: dict[str, Any] = {}
+                if pkg_info:
+                    eval_overlay_kwargs = {
+                        "installed_pkg_name": pkg_info[0],
+                        "installed_pkg_dir": pkg_info[1],
+                        "overlay_replace_files": [pkg_info[2]],
+                    }
                 commandment = generate_commandment_from_commands(
                     kernel_path=ctx.kernel_path,
                     compile_command=None,
                     correctness_command=correctness_cmd,
                     performance_command=perf_cmd or ctx.eval_command,
                     repo_root=ctx.repo_root,
+                    **eval_overlay_kwargs,
                 )
                 logger.info("  COMMANDMENT.md generated (legacy, from eval command)")
             except Exception as exc:
@@ -199,11 +224,19 @@ class ExplorePhase(Phase):
 
                 kernel_type = (ctx.discovery or {}).get("kernel", {}).get("type", "")
                 kernel_language = _infer_kernel_language(Path(ctx.kernel_path), kernel_type)
+                overlay_kwargs: dict[str, Any] = {}
+                if pkg_info:
+                    overlay_kwargs = {
+                        "installed_pkg_name": pkg_info[0],
+                        "installed_pkg_dir": pkg_info[1],
+                        "overlay_replace_files": [pkg_info[2]],
+                    }
                 commandment = generate_commandment(
                     kernel_path=ctx.kernel_path,
                     harness_path=harness_path,
                     repo_root=ctx.repo_root,
                     kernel_language=kernel_language,
+                    **overlay_kwargs,
                 )
                 logger.info("  COMMANDMENT.md generated (legacy, from harness)")
             except Exception as exc:

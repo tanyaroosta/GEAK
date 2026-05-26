@@ -450,7 +450,8 @@ def run_translation(
 _COMPUTE_OPS_RE = re.compile(
     r"\b("
     r"torch\.(?:mm|bmm|matmul|addmm|tanh|sigmoid|pow|sum|mean|softmax|"
-    r"relu|clamp|exp|log|sqrt|abs|sin|cos|where|einsum)"
+    r"relu|clamp|exp|log|sqrt|rsqrt|abs|sin|cos|where|einsum|"
+    r"var|std|var_mean|norm|cumsum)"
     r"|F\.(?:linear|conv2d|conv1d|conv3d|softmax|relu|gelu|silu|"
     r"scaled_dot_product_attention|batch_norm|max_pool2d|avg_pool2d|"
     r"layer_norm|leaky_relu|hardswish|mish|dropout)"

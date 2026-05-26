@@ -175,16 +175,16 @@ def _generate_simple(
     )
 
     if kernel_language == "cpp":
-        build_cmd = _detect_build_command(repo_root)
-        setup_section = (
-            "rm -rf ${GEAK_WORK_DIR}/.aiter_jit\n" + build_cmd + "\n"
-            "printf '#!/bin/bash\\nexport PYTHONPATH=%s:%s:${PYTHONPATH}\\n"
-            "export HIP_VISIBLE_DEVICES=%s\\n"
-            "export AITER_JIT_DIR=%s/.aiter_jit\\n"
-            'cd "%s" && exec python3 "$@"\\n\' '
-            '"${GEAK_WORK_DIR}" "${GEAK_REPO_ROOT}" "${GEAK_GPU_DEVICE}" "${GEAK_WORK_DIR}" "${GEAK_WORK_DIR}" '
-            "> ${GEAK_WORK_DIR}/run.sh && chmod +x ${GEAK_WORK_DIR}/run.sh"
+        from minisweagent.run.preprocess.compile_profile import (
+            render_worktree_setup_block,
+            resolve_compile_profile,
         )
+
+        profile = resolve_compile_profile(
+            kernel_path=kernel_path,
+            repo_root=repo_root,
+        )
+        setup_section = render_worktree_setup_block(profile, include_run_sh=True, run_sh_style="python")
     else:
         setup_section = (
             "printf '#!/bin/bash\\nexport PYTHONPATH=%s:%s:${PYTHONPATH}\\n"

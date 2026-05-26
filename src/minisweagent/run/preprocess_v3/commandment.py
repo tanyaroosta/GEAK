@@ -203,7 +203,8 @@ def _try_jinja_render(
             compile_command=_join_cmd(context.compile_command),
             baseline_metrics=context.baseline_metrics,
             codebase_context_path=(str(context.codebase_context_path) if context.codebase_context_path else ""),
-            **context.extras,
+            worktree_setup_block=context.extras.get("worktree_setup_block", ""),
+            **{k: v for k, v in context.extras.items() if k != "worktree_setup_block"},
         )
     except Exception as exc:
         logger.warning(

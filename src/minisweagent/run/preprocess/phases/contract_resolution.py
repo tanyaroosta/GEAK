@@ -19,7 +19,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from minisweagent.run.preprocess.contract_normalize import build_evaluation_contract
+from minisweagent.run.preprocess.compile_profile import build_evaluation_contract_with_profile
 from minisweagent.run.preprocess.phases.base import (
     Phase,
     PhaseContext,
@@ -38,15 +38,16 @@ class ContractResolutionPhase(Phase):
             ctx.phases_skipped.append((self.name, "no kernel_path"))
             return
 
-        contract: dict[str, Any] = build_evaluation_contract(ctx)
+        contract: dict[str, Any] = build_evaluation_contract_with_profile(ctx)
 
         out_path = Path(ctx.output_dir) / "evaluation_contract.json"
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(contract, indent=2, default=str), encoding="utf-8")
         ctx.evaluation_contract = contract
         logger.info(
-            "  evaluation_contract written (%s, compile_command=%s)",
+            "  evaluation_contract written (%s, compile_profile=%s, compile_command=%s)",
             out_path.name,
+            contract.get("compile_profile"),
             "set" if contract.get("compile_command") else "none",
         )
         ctx.phases_run.append(self.name)

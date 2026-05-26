@@ -335,6 +335,16 @@ def preflight_commandment_contract(
     if not commandment_path.exists():
         raise CommandmentExecutionError("PREFLIGHT", None, f"COMMANDMENT.md not found at {commandment_path}")
 
+    from minisweagent.run.preprocess.compile_profile import validate_commandment_executable_sections
+
+    contract_errors = validate_commandment_executable_sections(commandment_path)
+    if contract_errors:
+        raise CommandmentExecutionError(
+            "PREFLIGHT",
+            None,
+            "COMMANDMENT contract invalid: " + "; ".join(contract_errors),
+        )
+
     script = build_eval_script(str(commandment_path), ["SETUP", "CORRECTNESS"])
     if not script:
         logger.warning(

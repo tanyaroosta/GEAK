@@ -59,6 +59,12 @@ from pathlib import Path
 from typing import Any
 
 from minisweagent.kernel_languages.base import KernelLanguage
+from minisweagent.run.preprocess.compile_profile import (
+    build_evaluation_contract_with_profile,
+    render_worktree_setup_block,
+    resolve_compile_profile_for_output_dir,
+    write_evaluation_contract,
+)
 from minisweagent.run.preprocess_v3.baseline import (
     BaselineMetrics,
     ProfileResult,
@@ -81,6 +87,62 @@ from minisweagent.run.preprocess_v3.registry import SubagentRegistry, SubagentSp
 from minisweagent.run.preprocess_v3.translate import TranslationResult, translate_to_flydsl
 
 logger = logging.getLogger(__name__)
+
+
+def _freeze_evaluation_contract(
+    *,
+    kernel_language: KernelLanguage,
+    discovery_ctx: DiscoveryContext,
+    output_dir: Path,
+) -> Path:
+    """Write ``evaluation_contract.json`` after legacy discovery."""
+    from types import SimpleNamespace
+
+    contract_ctx = SimpleNamespace(
+        language=kernel_language,
+        kernel_path=str(discovery_ctx.kernel_path),
+        repo_root=str(discovery_ctx.repo_root),
+        eval_command=None,
+        harness=None,
+        correctness_command=None,
+        performance_command=None,
+        discovery=discovery_ctx.discovery,
+        codebase_context_path=(
+            str(discovery_ctx.codebase_context_path) if discovery_ctx.codebase_context_path else None
+        ),
+    )
+    contract = build_evaluation_contract_with_profile(contract_ctx)
+    return write_evaluation_contract(output_dir, contract)
+
+
+def _commandment_compile_context(
+    agent: PreprocessOrchestratorAgent,
+    *,
+    kernel_path: str,
+    repo_root: str,
+    harness_path: str | None = None,
+    baseline_metrics: dict | None = None,
+    out_path: str | None = None,
+) -> CommandmentContext:
+    """Build :class:`CommandmentContext` with worktree-safe compile Setup."""
+    output_dir = (
+        agent._extra_template_vars.get("output_dir") if hasattr(agent, "_extra_template_vars") else None
+    )
+    profile = resolve_compile_profile_for_output_dir(
+        output_dir=output_dir or Path(out_path or ".").parent,
+        kernel_path=kernel_path,
+        repo_root=repo_root,
+    )
+    setup_block = render_worktree_setup_block(profile, include_run_sh=False)
+    return CommandmentContext(
+        kernel_path=Path(kernel_path),
+        harness_path=Path(harness_path) if harness_path else None,
+        repo_root=Path(repo_root),
+        baseline_metrics=baseline_metrics,
+        compile_command=profile.compile_command,
+        kernel_language_kind=profile.kernel_language_kind,
+        extras={"worktree_setup_block": setup_block},
+    )
 
 
 #: Subagent names the orchestrator may dispatch. Anything outside this
@@ -1005,6 +1067,12 @@ def _make_tool_run_discovery(
         agent._collected["discovery_context_path"] = (
             str(discovery_context_path) if discovery_context_path.is_file() else None
         )
+        contract_path = _freeze_evaluation_contract(
+            kernel_language=kernel_language,
+            discovery_ctx=ctx,
+            output_dir=Path(output_dir),
+        )
+        agent._collected["evaluation_contract_path"] = str(contract_path)
         return {
             "ok": True,
             "kernel_path": str(ctx.kernel_path),
@@ -1289,11 +1357,13 @@ def _make_tool_render_commandment(
                 )
             out_path = str(Path(output_dir) / "COMMANDMENT.md")
 
-        ctx = CommandmentContext(
-            kernel_path=Path(kernel_path),
-            harness_path=Path(harness_path),
-            repo_root=Path(repo_root),
+        ctx = _commandment_compile_context(
+            agent,
+            kernel_path=kernel_path,
+            repo_root=repo_root,
+            harness_path=harness_path,
             baseline_metrics=baseline_metrics,
+            out_path=out_path,
         )
         text = render_commandment(kernel_language, ctx, out_path=Path(out_path))
         agent._collected["commandment_path"] = out_path
@@ -1393,16 +1463,24 @@ def _make_tool_commandment_from_user_command(
             cmd = cmd.replace(repo_root, "${GEAK_WORK_DIR}")
         modes_covered_tup = _normalise_modes(modes_covered)
         inferred_modes_tup = _normalise_modes(inferred_modes)
+        if original_harness_path and not modes_covered_tup and not inferred_modes_tup:
+            modes_covered_tup = PATH_A_MODES
         source_mode = modes_covered_tup[0] if modes_covered_tup else None
 
-        setup_body = (
-            "printf '#!/bin/bash\\nexport PYTHONPATH=%s:%s:${PYTHONPATH}\\n"
-            "export HIP_VISIBLE_DEVICES=%s\\n"
-            'cd "%s" && exec bash -lc "$*"\\n\' '
-            '"${GEAK_WORK_DIR}" "${GEAK_REPO_ROOT}" "${GEAK_GPU_DEVICE}" '
-            '"${GEAK_WORK_DIR}" '
-            "> ${GEAK_WORK_DIR}/run.sh && chmod +x ${GEAK_WORK_DIR}/run.sh"
+        kernel_path_str = str(
+            agent._extra_template_vars.get("kernel_path") if hasattr(agent, "_extra_template_vars") else ""
         )
+        if not kernel_path_str:
+            kernel_path_str = str(agent._collected.get("kernel_path") or "")
+        repo_path_str = repo_root or str(
+            agent._extra_template_vars.get("repo_root") if hasattr(agent, "_extra_template_vars") else ""
+        )
+        profile = resolve_compile_profile_for_output_dir(
+            output_dir=Path(out_path).parent,
+            kernel_path=kernel_path_str or repo_path_str or ".",
+            repo_root=repo_path_str or kernel_path_str or ".",
+        )
+        setup_body = render_worktree_setup_block(profile, include_run_sh=True, run_sh_style="bash")
         sections: dict[str, str] = {
             "setup": setup_body,
         }

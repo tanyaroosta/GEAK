@@ -57,13 +57,6 @@ def _try_jinja_render(
     inner_kernel: bool,
     profile_replays: int,
 ) -> str | None:
-    """Render the per-language Jinja commandment template if available.
-
-    Returns:
-        Rendered markdown string on success.
-        ``None`` when the language has no template OR rendering fails
-        (caller then falls back to legacy path).
-    """
     language = ctx.language
     if language is None or language.commandment_template_path is None:
         return None
@@ -84,6 +77,18 @@ def _try_jinja_render(
         undefined=StrictUndefined,  # catch template variable typos at render time
     )
     try:
+        from minisweagent.run.preprocess.compile_profile import (
+            render_worktree_setup_block,
+            resolve_compile_profile_for_output_dir,
+        )
+
+        profile = resolve_compile_profile_for_output_dir(
+            output_dir=ctx.output_dir,
+            kernel_path=ctx.kernel_path,
+            repo_root=ctx.repo_root,
+            eval_command=ctx.eval_command if isinstance(ctx.eval_command, str) else None,
+        )
+        worktree_setup_block = render_worktree_setup_block(profile, include_run_sh=False)
         tmpl = env.get_template(template_path.name)
         return tmpl.render(
             kernel_path=ctx.kernel_path,
@@ -94,6 +99,7 @@ def _try_jinja_render(
             correctness_command=correctness_cmd,
             performance_command=perf_cmd,
             compile_command=compile_cmd,
+            worktree_setup_block=worktree_setup_block,
         )
     except Exception as exc:
         logger.warning(

@@ -9,6 +9,7 @@
     - kernel_path         : absolute path to kernel.py
     - harness_path        : absolute path to harness.py
     - repo_root           : absolute path to repo root (for PYTHONPATH)
+    - worktree_setup_block: optional GEAK worktree Setup body (cache isolation + compile)
     - inner_kernel        : bool (True -> inner-kernel setup block)
     - profile_replays     : int (profiler replay count; default 3)
 
@@ -26,8 +27,18 @@ mandatory and enforced by kernel_languages/contract.py::validate_commandment.
 ## Setup
 
 ```bash
-export GEAK_WORK_DIR="${GEAK_WORK_DIR:-{{ repo_root }}}"
+{% if worktree_setup_block -%}
+{{ worktree_setup_block }}
 printf '#!/bin/bash\nexport PYTHONPATH=%s:%s:${PYTHONPATH}\nexport HIP_VISIBLE_DEVICES=%s\ncd "%s" && exec python3 "$@"\n' "${GEAK_WORK_DIR}" "${GEAK_REPO_ROOT:-{{ repo_root }}}" "${GEAK_GPU_DEVICE:-0}" "${GEAK_WORK_DIR}" > ${GEAK_WORK_DIR}/run.sh && chmod +x ${GEAK_WORK_DIR}/run.sh
+{%- else -%}
+export GEAK_WORK_DIR="${GEAK_WORK_DIR:-{{ repo_root }}}"
+export GEAK_BUILD_ROOT="${GEAK_WORK_DIR}/.geak_build"
+mkdir -p "${GEAK_BUILD_ROOT}"
+export TORCH_EXTENSIONS_DIR="${GEAK_BUILD_ROOT}/torch_ext"
+export PIP_CACHE_DIR="${GEAK_BUILD_ROOT}/pip_cache"
+export XDG_CACHE_HOME="${GEAK_BUILD_ROOT}/xdg_cache"
+printf '#!/bin/bash\nexport PYTHONPATH=%s:%s:${PYTHONPATH}\nexport HIP_VISIBLE_DEVICES=%s\ncd "%s" && exec python3 "$@"\n' "${GEAK_WORK_DIR}" "${GEAK_REPO_ROOT:-{{ repo_root }}}" "${GEAK_GPU_DEVICE:-0}" "${GEAK_WORK_DIR}" > ${GEAK_WORK_DIR}/run.sh && chmod +x ${GEAK_WORK_DIR}/run.sh
+{%- endif %}
 {% if inner_kernel -%}
 mkdir -p "${GEAK_WORK_DIR}/_work"
 cp "{{ kernel_path }}" "${GEAK_WORK_DIR}/_work/kernel.py"

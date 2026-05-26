@@ -19,7 +19,15 @@ from minisweagent.run.preprocess.contract_normalize import infer_compile_command
 
 logger = logging.getLogger(__name__)
 
-_CPP_KERNEL_SUFFIXES = frozenset({".cu", ".hip", ".cpp", ".cxx", ".cc"})
+#: File suffixes that signal a C/C++/HIP/CUDA kernel from a compile-profile
+#: point of view (i.e. needs a real build step in Setup, not just a Python
+#: import). Mirrors the broader ``_NONPY_KERNEL_SUFFIXES`` used by the
+#: legacy preprocessor so ``.cuh``/``.hpp``/``.h`` header-only kernels are
+#: classified as ``cpp`` and pick up ``jit_ext``/``prefix_pip``/``cmake``
+#: profiles, not the language-agnostic ``none`` fallback.
+_CPP_KERNEL_SUFFIXES = frozenset(
+    {".cu", ".cuh", ".hip", ".cpp", ".cxx", ".cc", ".hpp", ".hxx", ".hh", ".h"}
+)
 _PYTHON_PACKAGING_MARKERS = ("setup.py", "pyproject.toml", "setup.cfg")
 
 
@@ -85,15 +93,38 @@ def _profile_prefix_pip(*, kernel_language_kind: str) -> CompileProfile:
 
 
 def _profile_jit_ext(*, kernel_language_kind: str) -> CompileProfile:
-    # NOTE: we deliberately do NOT ``rm -rf`` the JIT dir. aiter / torch JIT
-    # extension builders hash kernel sources and only rebuild when sources
-    # actually change. Wiping the dir would force a 30s-2min full recompile
-    # on every ``save_and_test`` iteration.
+    # aiter / torch.utils.cpp_extension are import-time JIT: the *first*
+    # call to a ``@compile_ops``-decorated function (e.g.
+    # ``add_rmsnorm(...)``) inside CORRECTNESS triggers a hipcc build and
+    # writes the resulting ``.so`` under ``AITER_JIT_DIR``. Both
+    # ``torch.utils.cpp_extension.load`` and ``aiter.jit.core`` call
+    # ``os.makedirs(exist_ok=True)`` before writing, so we deliberately
+    # leave ``compile_command=None``.
+    #
+    # CRITICAL: aiter's source-change detection is just "does .so exist
+    # in AITER_JIT_DIR?" -- there is NO mtime check, NO source hash. In
+    # GEAK's iteration loop this would silently load the *first* iteration's
+    # ``.so`` on every subsequent ``save_and_test`` call, ignoring later
+    # patches. We mitigate with two env vars:
+    #
+    # 1. ``AITER_META_DIR=${GEAK_WORK_DIR}`` -- so aiter compiles sources
+    #    from the agent's worktree, not the globally installed copy.
+    #    (See ``jit/core.py`` ``AITER_CSRC_DIR = AITER_META_DIR/csrc``.)
+    #
+    # 2. ``AITER_REBUILD=1`` -- forces aiter to ``rm_module`` + rebuild the
+    #    target module once per Python process. Since ``save_and_test``
+    #    launches a fresh ``python3`` per iteration, each iteration gets
+    #    exactly one rebuild (so the agent's latest patch is reflected),
+    #    not N rebuilds within the same process.
     return CompileProfile(
         name="jit_ext",
         kernel_language_kind=kernel_language_kind,
-        env_exports=('export AITER_JIT_DIR="${GEAK_BUILD_ROOT}/jit"',),
-        compile_command='mkdir -p "${GEAK_BUILD_ROOT}/jit"',
+        env_exports=(
+            'export AITER_META_DIR="${GEAK_WORK_DIR}"',
+            'export AITER_JIT_DIR="${GEAK_BUILD_ROOT}/jit"',
+            'export AITER_REBUILD="${AITER_REBUILD:-1}"',
+        ),
+        compile_command=None,
         post_compile_exports=(
             'export PYTHONPATH="${GEAK_WORK_DIR}:${GEAK_REPO_ROOT}:${PYTHONPATH:-}"',
         ),

@@ -17,6 +17,34 @@ def test_infer_kernel_language_kind_cu_is_cpp() -> None:
     assert infer_kernel_language_kind("/repo/kernels/foo.cu") == "cpp"
 
 
+def test_infer_kernel_language_kind_header_extensions_are_cpp() -> None:
+    """Header-only HIP/CUDA kernels must still pick up the cpp profile path.
+
+    Regression test: ``.cuh`` and friends used to fall through to
+    ``kind="python"`` and skip the ``jit_ext`` / ``prefix_pip`` selection.
+    """
+    for suffix in (".cuh", ".hpp", ".hxx", ".hh", ".h", ".hip"):
+        assert infer_kernel_language_kind(f"/repo/kernels/foo{suffix}") == "cpp", suffix
+
+
+def test_aiter_cuh_kernel_still_resolves_jit_ext_profile(tmp_path: Path) -> None:
+    """A header-only ``.cuh`` kernel under an aiter-style repo must still
+    pick up the ``jit_ext`` profile (AITER_JIT_DIR isolation), not fall back
+    to the language-agnostic ``none`` profile.
+    """
+    repo = tmp_path / "aiter"
+    repo.mkdir()
+    (repo / "setup.py").write_text("# pkg", encoding="utf-8")
+    kernel = repo / "csrc" / "include" / "kernel.cuh"
+    kernel.parent.mkdir(parents=True)
+    kernel.write_text("template <typename T> __device__ void k();\n", encoding="utf-8")
+
+    profile = resolve_compile_profile(kernel_path=kernel, repo_root=repo)
+
+    assert profile.name == "jit_ext"
+    assert profile.kernel_language_kind == "cpp"
+
+
 def test_normalize_compile_rewrites_repo_root(tmp_path: Path) -> None:
     repo = tmp_path / "aiter"
     repo.mkdir()
@@ -36,12 +64,62 @@ def test_aiter_repo_uses_jit_ext_profile(tmp_path: Path) -> None:
     kernel.write_text("__global__ void k() {}", encoding="utf-8")
 
     profile = resolve_compile_profile(kernel_path=kernel, repo_root=repo)
+    env_block = "\n".join(profile.env_exports)
 
     assert profile.name == "jit_ext"
     assert profile.kernel_language_kind == "cpp"
-    assert "AITER_JIT_DIR" in "\n".join(profile.env_exports)
-    # ISSUE-3: must not wipe the JIT cache on every iteration
-    assert profile.compile_command and "rm -rf" not in profile.compile_command
+    # Cache isolation: separate AITER_JIT_DIR per worktree.
+    assert "AITER_JIT_DIR" in env_block
+    # aiter is import-time JIT: torch.utils.cpp_extension / aiter.jit handle
+    # both the directory creation and the actual compile themselves.
+    assert profile.compile_command is None
+
+
+def test_jit_ext_profile_forces_rebuild_and_worktree_source(tmp_path: Path) -> None:
+    """Regression guard for the silent-stale-.so hazard.
+
+    aiter caches by ``.so`` filename only -- no source mtime/hash check.
+    Without these two env vars, the second ``save_and_test`` iteration would
+    load the first iteration's stale ``.so`` and silently ignore the agent's
+    latest patch:
+
+    * ``AITER_META_DIR=${GEAK_WORK_DIR}`` -- compile sources come from the
+      agent's patched worktree, not the globally installed aiter package.
+    * ``AITER_REBUILD=1`` (default) -- forces aiter to rebuild the target
+      module once per ``python3`` process, so each iteration gets a fresh
+      ``.so``.
+    """
+    repo = tmp_path / "aiter"
+    repo.mkdir()
+    (repo / "setup.py").write_text("# pkg", encoding="utf-8")
+    kernel = repo / "csrc" / "kernels" / "k.cu"
+    kernel.parent.mkdir(parents=True)
+    kernel.write_text("__global__ void k() {}", encoding="utf-8")
+
+    profile = resolve_compile_profile(kernel_path=kernel, repo_root=repo)
+    env_block = "\n".join(profile.env_exports)
+
+    assert 'AITER_META_DIR="${GEAK_WORK_DIR}"' in env_block
+    assert 'AITER_REBUILD="${AITER_REBUILD:-1}"' in env_block
+
+
+def test_jit_ext_setup_has_no_flock_line(tmp_path: Path) -> None:
+    """jit_ext Setup must not wrap anything in flock — there's no build to lock."""
+    repo = tmp_path / "aiter"
+    repo.mkdir()
+    (repo / "setup.py").write_text("", encoding="utf-8")
+    kernel = repo / "csrc" / "kernels" / "k.cu"
+    kernel.parent.mkdir(parents=True)
+    kernel.write_text("", encoding="utf-8")
+
+    profile = resolve_compile_profile(kernel_path=kernel, repo_root=repo)
+    block = render_worktree_setup_block(profile, include_run_sh=False)
+
+    assert "flock" not in block
+    assert "AITER_JIT_DIR" in block
+    assert "AITER_META_DIR" in block
+    assert "AITER_REBUILD" in block
+    assert "TORCH_EXTENSIONS_DIR" in block
 
 
 def test_vllm_repo_uses_prefix_pip(tmp_path: Path) -> None:

@@ -275,7 +275,7 @@ def _build_condensed_kb(categories: list[str]) -> str:
         "| broadcast | `vector.broadcast(vec_type, scalar)` | scalar to vector |",
         "",
         "## Banned Ops (MUST replace with FlyDSL)",
-        "`torch.mm`, `torch.matmul`, `F.linear`, `nn.Linear()()`, `F.conv2d`, `F.batch_norm`, `F.max_pool2d`, `F.softmax`, `F.relu`, `F.scaled_dot_product_attention`, `torch.sqrt`, `torch.rsqrt`, `torch.ops.aten.*` compute ops",
+        "`torch.mm`, `torch.matmul`, `F.linear`, `nn.Linear()()`, `F.conv2d`, `F.batch_norm`, `F.max_pool2d`, `F.softmax`, `F.relu`, `F.scaled_dot_product_attention`, `torch.sqrt`, `torch.rsqrt`, `torch.pow`, `torch.tanh`, `torch.var_mean`, `torch.ops.aten.*` compute ops",
         "",
         "## Allowed Ops (structural only)",
         "`torch.empty`, `.view()`, `.reshape()`, `.transpose()`, `.permute()`, `.contiguous()`, `.to()`, `.half()`, `F.unfold`, `F.pad`, indexing, `torch.no_grad()`",
@@ -288,6 +288,8 @@ def _build_condensed_kb(categories: list[str]) -> str:
         "- NEVER decompose attention into GEMM+softmax+GEMM when flash attention fits (5-10x slower)",
         "- NEVER preshuffle weights in forward() (do it once in build_model)",
         "- NEVER call nn.Linear in forward() (extract weights, use preshuffle GEMM)",
+        "- NEVER use `torch.sqrt()`/`torch.rsqrt()`/`torch.var_mean()` — use `fx.math.sqrt`/`fx.math.rsqrt` inside @flyc.kernel, or `x.mean()`/`x.var()` for reductions",
+        "- NEVER inline activation formulas with `torch.tanh`/`torch.pow` (e.g. GELU approx) — implement as @flyc.kernel using `math.tanh`/`arith.mulf` from the arithmetic ops table above",
     ]
 
     if "gemm" in categories:
@@ -326,7 +328,7 @@ def _build_condensed_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then scale=weight/sqrt(var+eps), shift=bias-mean*scale",
+            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * fx.math.rsqrt(var + eps)`, `shift = bias - mean * scale`. MUST use `fx.math.rsqrt` (NOT torch.rsqrt/torch.sqrt).",
         ])
 
     return "\n".join(sections)
@@ -638,7 +640,7 @@ def _build_medium_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then scale=weight/sqrt(var+eps), shift=bias-mean*scale",
+            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * fx.math.rsqrt(var + eps)`, `shift = bias - mean * scale`. MUST use `fx.math.rsqrt` (NOT torch.rsqrt/torch.sqrt).",
         ])
 
     return "\n".join(sections)

@@ -288,7 +288,6 @@ def _build_condensed_kb(categories: list[str]) -> str:
         "- NEVER decompose attention into GEMM+softmax+GEMM when flash attention fits (5-10x slower)",
         "- NEVER preshuffle weights in forward() (do it once in build_model)",
         "- NEVER call nn.Linear in forward() (extract weights, use preshuffle GEMM)",
-        "- NEVER use `torch.sqrt()`/`torch.rsqrt()`/`torch.var_mean()` — use `fx.math.sqrt`/`fx.math.rsqrt` inside @flyc.kernel, or `x.mean()`/`x.var()` for reductions",
         "- NEVER inline activation formulas with `torch.tanh`/`torch.pow` (e.g. GELU approx) — implement as @flyc.kernel using `math.tanh`/`arith.mulf` from the arithmetic ops table above",
     ]
 
@@ -328,7 +327,7 @@ def _build_condensed_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: `x.mean(dim=0)` and `x.var(dim=0)` for channel stats (PyTorch reductions OK). Pass weight, bias, mean, var to @flyc.kernel which computes `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))` and applies BN in one fused pass. Do NOT compute scale/shift in Python with torch.sqrt/torch.rsqrt.",
+            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * (var + eps).rsqrt()`, `shift = bias - mean * scale`",
         ])
 
     return "\n".join(sections)
@@ -640,7 +639,7 @@ def _build_medium_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: `x.mean(dim=0)` and `x.var(dim=0)` for channel stats (PyTorch reductions OK). Pass weight, bias, mean, var to @flyc.kernel which computes `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))` and applies BN in one fused pass. Do NOT compute scale/shift in Python with torch.sqrt/torch.rsqrt.",
+            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * (var + eps).rsqrt()`, `shift = bias - mean * scale`",
         ])
 
     return "\n".join(sections)

@@ -328,7 +328,7 @@ def _build_condensed_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel for element-wise apply. Pre-compute params: `inv_std = (var + eps).rsqrt()`, `scale = weight * inv_std`, `shift = bias - mean * scale`. Use tensor `.rsqrt()` method, NOT `torch.rsqrt()`/`torch.sqrt()`. Pass scale/shift to kernel.",
+            "- BatchNorm2d: `x.mean(dim=0)` and `x.var(dim=0)` for channel stats (PyTorch reductions OK). Pass weight, bias, mean, var to @flyc.kernel which computes `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))` and applies BN in one fused pass. Do NOT compute scale/shift in Python with torch.sqrt/torch.rsqrt.",
         ])
 
     return "\n".join(sections)
@@ -640,7 +640,7 @@ def _build_medium_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel for element-wise apply. Pre-compute params: `inv_std = (var + eps).rsqrt()`, `scale = weight * inv_std`, `shift = bias - mean * scale`. Use tensor `.rsqrt()` method, NOT `torch.rsqrt()`/`torch.sqrt()`. Pass scale/shift to kernel.",
+            "- BatchNorm2d: `x.mean(dim=0)` and `x.var(dim=0)` for channel stats (PyTorch reductions OK). Pass weight, bias, mean, var to @flyc.kernel which computes `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))` and applies BN in one fused pass. Do NOT compute scale/shift in Python with torch.sqrt/torch.rsqrt.",
         ])
 
     return "\n".join(sections)

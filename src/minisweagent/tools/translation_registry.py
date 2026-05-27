@@ -274,7 +274,8 @@ def _build_condensed_kb(categories: list[str]) -> str:
         "| constant | `arith.constant(val, type=T.f32())` | scalar constant |",
         "| broadcast | `vector.broadcast(vec_type, scalar)` | scalar to vector |",
         "",
-        "## Banned Ops (MUST replace with FlyDSL)",
+        "## Banned Ops (MUST NOT appear anywhere in forward() or methods called from forward())",
+        "These ops must be implemented inside a `@flyc.kernel` using the FlyDSL arithmetic ops above. If the PyTorch version appears in a helper method outside a kernel, move the computation into a `@flyc.kernel`.",
         "`torch.mm`, `torch.matmul`, `F.linear`, `nn.Linear()()`, `F.conv2d`, `F.batch_norm`, `F.max_pool2d`, `F.softmax`, `F.relu`, `F.scaled_dot_product_attention`, `torch.sqrt`, `torch.rsqrt`, `torch.pow`, `torch.tanh`, `torch.var_mean`, `torch.ops.aten.*` compute ops",
         "",
         "## Allowed Ops (structural only)",
@@ -327,7 +328,7 @@ def _build_condensed_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * (var + eps).rsqrt()`, `shift = bias - mean * scale`. IMPORTANT: use tensor method `.rsqrt()` — do NOT use `torch.sqrt()` (it is a banned op)",
+            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * (var + eps).rsqrt()`, `shift = bias - mean * scale`",
         ])
 
     return "\n".join(sections)
@@ -564,7 +565,8 @@ def _build_medium_kb(categories: list[str]) -> str:
         "| compare | `arith.cmpf(arith.CmpFPredicate.ogt, a, b)` | float compare |",
         "| select | `arith.select(cond, a, b)` | ternary select |",
         "",
-        "## Banned Ops (MUST replace with FlyDSL)",
+        "## Banned Ops (MUST NOT appear anywhere in forward() or methods called from forward())",
+        "These ops must be implemented inside a `@flyc.kernel` using the FlyDSL arithmetic ops above. If the PyTorch version appears in a helper method outside a kernel, move the computation into a `@flyc.kernel`.",
         "`torch.mm`, `torch.matmul`, `F.linear`, `nn.Linear()()`, `F.conv2d`, `F.batch_norm`,",
         "`F.max_pool2d`, `F.softmax`, `F.relu`, `F.gelu`, `torch.tanh`, `torch.sigmoid`,",
         "`torch.pow`, `torch.sum`, `torch.mean`, `F.scaled_dot_product_attention`,",
@@ -639,7 +641,7 @@ def _build_medium_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * (var + eps).rsqrt()`, `shift = bias - mean * scale`. IMPORTANT: use tensor method `.rsqrt()` — do NOT use `torch.sqrt()` (it is a banned op)",
+            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * (var + eps).rsqrt()`, `shift = bias - mean * scale`",
         ])
 
     return "\n".join(sections)

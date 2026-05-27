@@ -327,7 +327,7 @@ def _build_condensed_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * (var + eps).rsqrt()`, `shift = bias - mean * scale`",
+            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * (var + eps).rsqrt()`, `shift = bias - mean * scale`. IMPORTANT: use tensor method `.rsqrt()` — do NOT use `torch.sqrt()` (it is a banned op)",
         ])
 
     return "\n".join(sections)
@@ -639,7 +639,7 @@ def _build_medium_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * (var + eps).rsqrt()`, `shift = bias - mean * scale`",
+            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * (var + eps).rsqrt()`, `shift = bias - mean * scale`. IMPORTANT: use tensor method `.rsqrt()` — do NOT use `torch.sqrt()` (it is a banned op)",
         ])
 
     return "\n".join(sections)

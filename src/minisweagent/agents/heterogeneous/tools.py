@@ -71,6 +71,13 @@ def tool_generate_tasks(
         ("baseline_metrics_path", "baseline_metrics.json"),
         ("discovery_path", "discovery.json"),
         ("codebase_context_path", "CODEBASE_CONTEXT.md"),
+        # DRA: opt-in via GEAK_DRA_ENABLE=1 in preprocess; populated by
+        # DeepResearchPhase. The task_generator already accepts
+        # deep_search_path; this line completes the producer-consumer
+        # contract by auto-discovering the artifact from the preprocess
+        # output dir, matching the convention used for the other
+        # artifacts above.
+        ("deep_search_path", "deep_search.md"),
     ]:
         p = pp_dir / filename
         if p.exists():

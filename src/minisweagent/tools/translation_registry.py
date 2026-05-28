@@ -256,21 +256,21 @@ def _build_condensed_kb(categories: list[str]) -> str:
         "## Element-wise Kernel Pattern",
         "Use `@flyc.kernel` with: `fx.logical_divide` → `fx.slice(bid)` → `fx.logical_divide(vec_width)` → `fx.copy_atom_call` load → arith op → store. BLOCK_DIM=256, VEC_WIDTH=8.",
         "",
-        "## Arithmetic Ops (fx.arith / fx.math)",
-        "| torch | FlyDSL | Notes |",
+        "## Arithmetic Ops (inside @flyc.kernel only)",
+        "| Op | FlyDSL | Notes |",
         "|---|---|---|",
         "| `a + b` | `arith.addf(a, b)` | vector float add |",
         "| `a - b` | `arith.subf(a, b)` | vector float sub |",
         "| `a * b` | `arith.mulf(a, b)` | vector float mul |",
         "| `a / b` | `arith.divf(a, b)` | vector float div |",
         "| `-a` | `arith.negf(a)` | negate |",
-        "| `torch.sqrt` | `fx.math.sqrt(x)` | square root |",
-        "| `torch.rsqrt` | `fx.math.rsqrt(x)` | reciprocal sqrt |",
-        "| `max(a,b)` | `arith.maximumf(a, b)` | element-wise max |",
-        "| `min(a,b)` | `arith.minimumf(a, b)` | element-wise min |",
-        "| `torch.exp` | `exp2(x * log2e)` | via hardware exp2 |",
-        "| `torch.tanh` | `2*sigmoid(2x) - 1` | via sigmoid decomposition |",
-        "| `torch.abs` | `math.absf(x)` | absolute value |",
+        "| sqrt(x) | `fx.math.sqrt(x)` | square root |",
+        "| 1/sqrt(x) | `fx.math.rsqrt(x)` | reciprocal sqrt |",
+        "| max(a,b) | `arith.maximumf(a, b)` | element-wise max |",
+        "| min(a,b) | `arith.minimumf(a, b)` | element-wise min |",
+        "| exp(x) | `exp2(x * log2e)` | via hardware exp2 |",
+        "| tanh(x) | `2*sigmoid(2x) - 1` | via sigmoid decomposition |",
+        "| abs(x) | `math.absf(x)` | absolute value |",
         "| constant | `arith.constant(val, type=T.f32())` | scalar constant |",
         "| broadcast | `vector.broadcast(vec_type, scalar)` | scalar to vector |",
         "",
@@ -328,7 +328,7 @@ def _build_condensed_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * (var + eps).rsqrt()`, `shift = bias - mean * scale`",
+            "- BatchNorm2d: custom @flyc.kernel. Reductions (`x.mean()`, `x.var()`) OK in Python. Pass weight, bias, mean, var, eps into the `@flyc.kernel` and compute `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))` inside it — then apply `out = arith.addf(arith.mulf(x, scale), shift)` in the same kernel.",
         ])
 
     return "\n".join(sections)
@@ -641,7 +641,7 @@ def _build_medium_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel. Training mode (default): compute batch mean/var dynamically `x.mean(dim=(0,2,3))`, then `scale = weight * (var + eps).rsqrt()`, `shift = bias - mean * scale`",
+            "- BatchNorm2d: custom @flyc.kernel. Reductions (`x.mean()`, `x.var()`) OK in Python. Pass weight, bias, mean, var, eps into the `@flyc.kernel` and compute `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))` inside it — then apply `out = arith.addf(arith.mulf(x, scale), shift)` in the same kernel.",
         ])
 
     return "\n".join(sections)

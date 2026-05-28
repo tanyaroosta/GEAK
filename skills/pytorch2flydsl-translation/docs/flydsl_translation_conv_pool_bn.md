@@ -211,8 +211,9 @@ class Model(nn.Module):
 ## BatchNorm2d via Custom @flyc.kernel
 
 In inference mode, BatchNorm2d is a per-channel affine transform:
-`output = input * scale + shift` where `scale = weight / sqrt(var + eps)`
-and `shift = bias - mean * scale`. Pre-compute scale/shift once in `__init__`.
+`output = input * scale + shift` where `scale = weight * rsqrt(var + eps)`
+and `shift = bias - mean * scale`. Pre-compute scale/shift once in `__init__`
+using `fx.math.rsqrt` inside a `@flyc.kernel` (do NOT use `torch.sqrt` or `.rsqrt()` in Python).
 
 Do NOT use `F.batch_norm` or `nn.BatchNorm2d` — use a custom `@flyc.kernel`.
 
@@ -298,8 +299,11 @@ class Model(nn.Module):
         self._shift = None
 
     def _precompute(self):
-        scale = self.weight / torch.sqrt(self.running_var + self.eps)
-        shift = self.bias - self.running_mean * scale
+        # For eval mode only: pre-compute on CPU/init is acceptable
+        # In forward-path code, use fx.math.rsqrt inside @flyc.kernel instead
+        inv_std = 1.0 / (self.running_var + self.eps).float().sqrt()
+        scale = self.weight.float() * inv_std
+        shift = self.bias.float() - self.running_mean.float() * scale
         self._scale = scale.contiguous()
         self._shift = shift.contiguous()
 
@@ -373,14 +377,18 @@ their default mode (training). Check the source kernel: if it does not call
 
 **Training mode** (default -- no `.eval()` call in source kernel):
 - Do NOT fuse BN into conv weights (batch stats change each forward pass)
-- Compute per-channel mean and variance from the current batch:
+- Compute per-channel mean and variance from the current batch in Python:
   `mean = x.mean(dim=(0, 2, 3))` and `var = x.var(dim=(0, 2, 3), unbiased=False)`
   (`.mean()` and `.var()` are basic tensor reductions, not forbidden compute ops)
-- Compute dynamic scale/shift: `scale = weight / sqrt(var + eps)`,
-  `shift = bias - mean * scale`
-- Apply element-wise: `out = x * scale + shift` via a custom `@flyc.kernel`
-- Perform the mean/var computation in fp32 for numerical stability, then cast
-  scale/shift back to fp16 before passing to the FlyDSL kernel
+- Pass weight, bias, mean, var, eps into a custom `@flyc.kernel` which computes
+  scale and shift internally using `fx.math.rsqrt`:
+  `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`,
+  `shift = arith.subf(b, arith.mulf(m, scale))`
+  then applies `out = arith.addf(arith.mulf(x, scale), shift)` in the same kernel
+- Do NOT compute scale/shift in Python using `torch.sqrt`, `torch.rsqrt`, or
+  tensor methods `.sqrt()`/`.rsqrt()` — these are PyTorch compute ops and must
+  be inside a `@flyc.kernel` as `fx.math.*` equivalents
+- Perform the mean/var reduction in fp32 for numerical stability
 
 ## Composing Multiple Ops (ResNet Pattern)
 

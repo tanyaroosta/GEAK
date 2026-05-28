@@ -273,6 +273,8 @@ def _build_condensed_kb(categories: list[str]) -> str:
         "| abs(x) | `math.absf(x)` | absolute value |",
         "| constant | `arith.constant(val, type=T.f32())` | scalar constant |",
         "| broadcast | `vector.broadcast(vec_type, scalar)` | scalar to vector |",
+        "| f32→f16 | `arith.truncf(val, T.vec(W, T.f16))` | narrow float precision |",
+        "| f16→f32 | `arith.extf(T.vec(W, T.f32), val)` | widen float precision |",
         "",
         "## Banned Ops (MUST NOT appear anywhere in forward() or methods called from forward())",
         "These ops must be implemented inside a `@flyc.kernel` using the FlyDSL arithmetic ops above. If the PyTorch version appears in a helper method outside a kernel, move the computation into a `@flyc.kernel`.",
@@ -328,7 +330,7 @@ def _build_condensed_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel. Reductions (`x.mean()`, `x.var()`) OK in Python. Pass weight, bias, mean, var, eps into the `@flyc.kernel` and compute `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))` inside it — then apply `out = arith.addf(arith.mulf(x, scale), shift)` in the same kernel.",
+            "- BatchNorm2d: custom @flyc.kernel. Reductions (`x.mean()`, `x.var()`) OK in Python. Pass weight, bias, mean, var, eps into the `@flyc.kernel` and compute `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))` inside it — then apply `out = arith.addf(arith.mulf(x, scale), shift)` in the same kernel. Use `arith.truncf` to output fp16 scale/shift. DO NOT use `torch.sqrt`, `torch.rsqrt`, or tensor `.sqrt()`/`.rsqrt()` in Python — these MUST be inside a `@flyc.kernel` as `fx.math.*` equivalents.",
         ])
 
     return "\n".join(sections)
@@ -564,6 +566,8 @@ def _build_medium_kb(categories: list[str]) -> str:
         "| broadcast | `vector.broadcast(vec_type, scalar)` | scalar to vector |",
         "| compare | `arith.cmpf(arith.CmpFPredicate.ogt, a, b)` | float compare |",
         "| select | `arith.select(cond, a, b)` | ternary select |",
+        "| f32→f16 | `arith.truncf(val, T.vec(W, T.f16))` | narrow float precision |",
+        "| f16→f32 | `arith.extf(T.vec(W, T.f32), val)` | widen float precision |",
         "",
         "## Banned Ops (MUST NOT appear anywhere in forward() or methods called from forward())",
         "These ops must be implemented inside a `@flyc.kernel` using the FlyDSL arithmetic ops above. If the PyTorch version appears in a helper method outside a kernel, move the computation into a `@flyc.kernel`.",
@@ -641,7 +645,7 @@ def _build_medium_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel. Reductions (`x.mean()`, `x.var()`) OK in Python. Pass weight, bias, mean, var, eps into the `@flyc.kernel` and compute `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))` inside it — then apply `out = arith.addf(arith.mulf(x, scale), shift)` in the same kernel.",
+            "- BatchNorm2d: custom @flyc.kernel. Reductions (`x.mean()`, `x.var()`) OK in Python. Pass weight, bias, mean, var, eps into the `@flyc.kernel` and compute `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))` inside it — then apply `out = arith.addf(arith.mulf(x, scale), shift)` in the same kernel. Use `arith.truncf` to output fp16 scale/shift. DO NOT use `torch.sqrt`, `torch.rsqrt`, or tensor `.sqrt()`/`.rsqrt()` in Python — these MUST be inside a `@flyc.kernel` as `fx.math.*` equivalents.",
         ])
 
     return "\n".join(sections)

@@ -389,6 +389,110 @@ their default mode (training). Check the source kernel: if it does not call
   tensor methods `.sqrt()`/`.rsqrt()` — these are PyTorch compute ops and must
   be inside a `@flyc.kernel` as `fx.math.*` equivalents
 - Perform the mean/var reduction in fp32 for numerical stability
+- Use `arith.truncf` to convert fp32 scale/shift to fp16 for the BN apply kernel
+
+### Training-mode BN: scale/shift computation kernel
+
+Complete example of a `@flyc.kernel` that computes BN scale and shift from
+mean, var, weight, bias (all fp32) and outputs fp16 scale/shift via `arith.truncf`:
+
+```python
+BN_VEC_WIDTH = 4  # 4 × 32-bit = 128-bit loads for fp32
+
+@flyc.kernel
+def bn_compute_params_kernel(
+    Mean: fx.Tensor, Var: fx.Tensor, Weight: fx.Tensor, Bias: fx.Tensor,
+    ScaleOut: fx.Tensor, ShiftOut: fx.Tensor,
+    block_dim: fx.Constexpr[int], vec_width: fx.Constexpr[int],
+):
+    bid = fx.block_idx.x
+    tid = fx.thread_idx.x
+    tile_elems = block_dim * vec_width
+
+    # Load mean, var, weight, bias (all fp32)
+    tM = fx.logical_divide(Mean, fx.make_layout(tile_elems, 1))
+    tV = fx.logical_divide(Var, fx.make_layout(tile_elems, 1))
+    tW = fx.logical_divide(Weight, fx.make_layout(tile_elems, 1))
+    tB = fx.logical_divide(Bias, fx.make_layout(tile_elems, 1))
+    tM = fx.slice(tM, (None, bid))
+    tV = fx.slice(tV, (None, bid))
+    tW = fx.slice(tW, (None, bid))
+    tB = fx.slice(tB, (None, bid))
+    tM = fx.logical_divide(tM, fx.make_layout(vec_width, 1))
+    tV = fx.logical_divide(tV, fx.make_layout(vec_width, 1))
+    tW = fx.logical_divide(tW, fx.make_layout(vec_width, 1))
+    tB = fx.logical_divide(tB, fx.make_layout(vec_width, 1))
+
+    copy_bits_f32 = vec_width * 32
+    RegTyF32 = fx.MemRefType.get(T.f32, fx.LayoutType.get(vec_width, 1), fx.AddressSpace.Register)
+    reg_layout = fx.make_layout(vec_width, 1)
+    copyAtomF32 = fx.make_copy_atom(fx.UniversalCopy(copy_bits_f32), fx.Float32)
+
+    rM = fx.memref_alloca(RegTyF32, reg_layout)
+    rV = fx.memref_alloca(RegTyF32, reg_layout)
+    rW = fx.memref_alloca(RegTyF32, reg_layout)
+    rB = fx.memref_alloca(RegTyF32, reg_layout)
+    fx.copy_atom_call(copyAtomF32, fx.slice(tM, (None, tid)), rM)
+    fx.copy_atom_call(copyAtomF32, fx.slice(tV, (None, tid)), rV)
+    fx.copy_atom_call(copyAtomF32, fx.slice(tW, (None, tid)), rW)
+    fx.copy_atom_call(copyAtomF32, fx.slice(tB, (None, tid)), rB)
+
+    vM = fx.memref_load_vec(rM)
+    vV = fx.memref_load_vec(rV)
+    vW = fx.memref_load_vec(rW)
+    vB = fx.memref_load_vec(rB)
+
+    # scale = weight * rsqrt(var + eps), shift = bias - mean * scale
+    vec_ty_f32 = T.vec(vec_width, T.f32)
+    eps_vec = vector.broadcast(vec_ty_f32, arith.constant(1e-5, type=T.f32))
+    inv_std = fx.math.rsqrt(arith.addf(vV, eps_vec))
+    vScale = arith.mulf(vW, inv_std)
+    vShift = arith.subf(vB, arith.mulf(vM, vScale))
+
+    # Truncate fp32 -> fp16 for output
+    vec_ty_f16 = T.vec(vec_width, T.f16)
+    vScale_f16 = arith.truncf(vScale, vec_ty_f16)
+    vShift_f16 = arith.truncf(vShift, vec_ty_f16)
+
+    # Store fp16 scale/shift
+    tSO = fx.logical_divide(ScaleOut, fx.make_layout(tile_elems, 1))
+    tShO = fx.logical_divide(ShiftOut, fx.make_layout(tile_elems, 1))
+    tSO = fx.slice(tSO, (None, bid))
+    tShO = fx.slice(tShO, (None, bid))
+    tSO = fx.logical_divide(tSO, fx.make_layout(vec_width, 1))
+    tShO = fx.logical_divide(tShO, fx.make_layout(vec_width, 1))
+
+    copy_bits_f16 = vec_width * 16
+    RegTyF16 = fx.MemRefType.get(T.f16, fx.LayoutType.get(vec_width, 1), fx.AddressSpace.Register)
+    copyAtomF16 = fx.make_copy_atom(fx.UniversalCopy(copy_bits_f16), fx.Float16)
+    rSO = fx.memref_alloca(RegTyF16, reg_layout)
+    rShO = fx.memref_alloca(RegTyF16, reg_layout)
+    fx.memref_store_vec(vScale_f16, rSO)
+    fx.memref_store_vec(vShift_f16, rShO)
+    fx.copy_atom_call(copyAtomF16, rSO, fx.slice(tSO, (None, tid)))
+    fx.copy_atom_call(copyAtomF16, rShO, fx.slice(tShO, (None, tid)))
+```
+
+Python-side usage:
+
+```python
+def _compute_bn_params(self, x_nhwc, weight, bias, device):
+    C = x_nhwc.shape[1]
+    mean_f32 = x_nhwc.float().mean(dim=0)       # (C,) fp32 — allowed reduction
+    var_f32 = x_nhwc.float().var(dim=0, unbiased=False)  # (C,) fp32
+
+    scale_out = torch.empty(C, dtype=torch.float16, device=device)
+    shift_out = torch.empty(C, dtype=torch.float16, device=device)
+
+    bn_compute_params_launch(
+        mean_f32.contiguous(), var_f32.contiguous(),
+        weight.float().contiguous(), bias.float().contiguous(),
+        scale_out, shift_out, C, 256, BN_VEC_WIDTH,
+        stream=torch.cuda.current_stream())
+    return scale_out, shift_out
+```
+
+Then pass fp16 `scale`/`shift` to the existing BN apply kernel (same as eval mode).
 
 ## Composing Multiple Ops (ResNet Pattern)
 

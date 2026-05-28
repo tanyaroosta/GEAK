@@ -237,6 +237,11 @@ result = arith.select(cond, true_val, false_val)
 
 # Type casting
 idx = arith.index_cast(T.index, int_val)
+
+# Float precision conversion
+narrowed = arith.truncf(f32_vec, T.vec(width, T.f16))   # fp32 -> fp16
+widened  = arith.extf(T.vec(width, T.f32), f16_vec)      # fp16 -> fp32
+# Method form also works: widened = f16_vec.extf(T.vec(width, T.f32))
 ```
 
 ## Vector Operations

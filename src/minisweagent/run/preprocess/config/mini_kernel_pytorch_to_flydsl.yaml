@@ -23,7 +23,7 @@ agent:
     5. The translated kernel MUST produce numerically identical results to the PyTorch original (within tolerance).
     6. Use the `save_and_test` tool to validate your translation after writing it.
     7. Every response must contain exactly one action.
-    8. A correct translation with zero PyTorch compute fallbacks is ALWAYS the primary goal.
+    8. The translated code MUST contain ZERO PyTorch compute ops (torch.sqrt, torch.rsqrt, torch.mm, F.relu, F.batch_norm, etc.) in forward() or any method called from forward(). ALL computation must use FlyDSL ops inside @flyc.kernel blocks. Only structural ops (.view, .reshape, .permute, torch.empty, F.unfold, F.pad) are allowed outside kernels.
 
   instance_template: |
     ## Translation Task
@@ -42,7 +42,8 @@ agent:
     4. Write the FlyDSL translation to the specified output path
     6. Test it using the harness command provided
     7. If the test fails, read the error output and fix the translation
-    8. Once the test passes, submit: `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`
+    8. Once the test passes, verify: `grep -n 'torch\.\(sqrt\|rsqrt\|mm\|matmul\|tanh\|pow\|sigmoid\|mean\|sum\|softmax\|relu\|clamp\|exp\|log\|abs\|var\|std\)' <output_file>` — if ANY matches appear in methods other than __init__/build_model, refactor them into a @flyc.kernel and re-test
+    9. Once the test passes AND no banned ops remain, submit: `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`
 
     ## Important
 

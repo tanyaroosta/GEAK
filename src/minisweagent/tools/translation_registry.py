@@ -330,7 +330,7 @@ def _build_condensed_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: TWO custom @flyc.kernels. (1) Stats kernel: reshape NHWC to `(C, NHW)` fp32, row-wise sum + sum_sq via wave-shuffle block reduction, compute `mean = sum/count`, `var = sum_sq/count - mean*mean`. (2) Params kernel: compute `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))`, then apply `out = arith.addf(arith.mulf(x, scale), shift)`. Use `arith.truncf` for fp16 scale/shift. DO NOT use `torch.sqrt`, `torch.rsqrt`, `.sqrt()`, `.rsqrt()`, `.mean()`, `.var()`, `torch.mean`, or `torch.var` in Python — ALL compute ops MUST be inside `@flyc.kernel`.",
+            "- BatchNorm2d (training): TWO custom @flyc.kernels — stats + params. Copy-paste reference with usage: `cat $(find /data -maxdepth 2 -name bn_kernels_reference.py -print -quit)` (READ THIS FIRST for any BN kernel). DO NOT use `torch.sqrt`, `.rsqrt()`, `.mean()`, `.var()`, `torch.mean`, or `torch.var` in Python — ALL compute ops MUST be inside `@flyc.kernel`.",
         ])
 
     return "\n".join(sections)
@@ -645,7 +645,7 @@ def _build_medium_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: TWO custom @flyc.kernels. (1) Stats kernel: reshape NHWC to `(C, NHW)` fp32, row-wise sum + sum_sq via wave-shuffle block reduction, compute `mean = sum/count`, `var = sum_sq/count - mean*mean`. (2) Params kernel: compute `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))`, then apply `out = arith.addf(arith.mulf(x, scale), shift)`. Use `arith.truncf` for fp16 scale/shift. DO NOT use `torch.sqrt`, `torch.rsqrt`, `.sqrt()`, `.rsqrt()`, `.mean()`, `.var()`, `torch.mean`, or `torch.var` in Python — ALL compute ops MUST be inside `@flyc.kernel`.",
+            "- BatchNorm2d (training): TWO custom @flyc.kernels — stats + params. Copy-paste reference with usage: `cat $(find /data -maxdepth 2 -name bn_kernels_reference.py -print -quit)` (READ THIS FIRST for any BN kernel). DO NOT use `torch.sqrt`, `.rsqrt()`, `.mean()`, `.var()`, `torch.mean`, or `torch.var` in Python — ALL compute ops MUST be inside `@flyc.kernel`.",
         ])
 
     return "\n".join(sections)

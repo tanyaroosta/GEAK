@@ -330,7 +330,7 @@ def _build_condensed_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel. Reductions (`x.mean()`, `x.var()`) OK in Python. Pass weight, bias, mean, var, eps into the `@flyc.kernel` and compute `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))` inside it — then apply `out = arith.addf(arith.mulf(x, scale), shift)` in the same kernel. Use `arith.truncf` to output fp16 scale/shift. DO NOT use `torch.sqrt`, `torch.rsqrt`, or tensor `.sqrt()`/`.rsqrt()` in Python — these MUST be inside a `@flyc.kernel` as `fx.math.*` equivalents.",
+            "- BatchNorm2d (training): TWO custom @flyc.kernels. (1) Stats kernel: reshape NHWC to `(C, NHW)` fp32, row-wise sum + sum_sq via wave-shuffle block reduction, compute `mean = sum/count`, `var = sum_sq/count - mean*mean`. (2) Params kernel: compute `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))`, then apply `out = arith.addf(arith.mulf(x, scale), shift)`. Use `arith.truncf` for fp16 scale/shift. DO NOT use `torch.sqrt`, `torch.rsqrt`, `.sqrt()`, `.rsqrt()`, `.mean()`, `.var()`, `torch.mean`, or `torch.var` in Python — ALL compute ops MUST be inside `@flyc.kernel`.",
         ])
 
     return "\n".join(sections)
@@ -645,7 +645,7 @@ def _build_medium_kb(categories: list[str]) -> str:
             "## Conv/Pool/BN",
             "- Conv2d: `F.unfold` (im2col) + preshuffle GEMM (cast patches to fp16). Weight preshuffled once.",
             "- MaxPool2d: custom @flyc.kernel with `arith.maximumf` over window elements",
-            "- BatchNorm2d: custom @flyc.kernel. Reductions (`x.mean()`, `x.var()`) OK in Python. Pass weight, bias, mean, var, eps into the `@flyc.kernel` and compute `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))` inside it — then apply `out = arith.addf(arith.mulf(x, scale), shift)` in the same kernel. Use `arith.truncf` to output fp16 scale/shift. DO NOT use `torch.sqrt`, `torch.rsqrt`, or tensor `.sqrt()`/`.rsqrt()` in Python — these MUST be inside a `@flyc.kernel` as `fx.math.*` equivalents.",
+            "- BatchNorm2d (training): TWO custom @flyc.kernels. (1) Stats kernel: reshape NHWC to `(C, NHW)` fp32, row-wise sum + sum_sq via wave-shuffle block reduction, compute `mean = sum/count`, `var = sum_sq/count - mean*mean`. (2) Params kernel: compute `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`, `shift = arith.subf(b, arith.mulf(m, scale))`, then apply `out = arith.addf(arith.mulf(x, scale), shift)`. Use `arith.truncf` for fp16 scale/shift. DO NOT use `torch.sqrt`, `torch.rsqrt`, `.sqrt()`, `.rsqrt()`, `.mean()`, `.var()`, `torch.mean`, or `torch.var` in Python — ALL compute ops MUST be inside `@flyc.kernel`.",
         ])
 
     return "\n".join(sections)

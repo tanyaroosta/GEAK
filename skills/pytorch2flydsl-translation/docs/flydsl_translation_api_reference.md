@@ -381,12 +381,12 @@ GEMM additional parameters: `waves_per_eu` (int, optional) limits CU occupancy (
 
 All pre-built kernels use: `BLOCK_THREADS=256`, `VEC_WIDTH=8`, `WARP_SIZE=64` (AMD wavefront).
 
-### Reduction Helpers (`kernels/reduce.py`)
+### Reduction Helpers (`kernels/kernels_common.py`)
 
-Reusable warp/block reduction functions used by normalization and softmax kernels:
+Reusable warp and block reduction functions used by normalization and softmax kernels:
 
 ```python
-from kernels.reduce import reduce_vec_max, reduce_vec_sum, make_block_reduce
+from kernels.kernels_common import reduce_vec_max, reduce_vec_sum, make_block_reduce, make_block_reduce_add, make_block_reduce_add2
 ```
 
 | Function | Description |
@@ -394,6 +394,8 @@ from kernels.reduce import reduce_vec_max, reduce_vec_sum, make_block_reduce
 | `reduce_vec_max(vec, VEC_WIDTH)` | Vector reduction to max via `maxnumf` |
 | `reduce_vec_sum(vec, VEC_WIDTH)` | Vector reduction to sum via `add` |
 | `make_block_reduce(tid, BLOCK_SIZE)` | Block-wide reduction: intra-wave XOR shuffle + LDS cross-wave sync |
+| `make_block_reduce_add(tid, WARP_SIZE, RED_SLOTS)` | Block reduction for addition (single-wave fast path) |
+| `make_block_reduce_add2(tid, ...)` | Dual independent scalar reduction (e.g., sum + sum_sq simultaneously) |
 
 ## AMD Hardware Reference
 
@@ -411,7 +413,7 @@ use `BLOCK_THREADS=256` and `VEC_WIDTH=8`.
 | `torch.relu(x)` | `arith.maximumf(val, zero)` | Custom kernel |
 | `torch.sigmoid(x)` | `1 / (1 + exp(-x))` using arith + exp2 | Custom kernel |
 | `torch.clamp(x, min=a)` | `arith.maximumf(val, a_const)` | Custom kernel |
-| `torch.mean(x)` | Parallel reduction (see reduction patterns) | Custom kernel |
+| `torch.mean(x)` / `.mean()` | Row-wise sum + divide via block reduction (see BN stats kernel) | Custom kernel |
 | `torch.softmax(x)` | `build_softmax_module()` | **Pre-built** |
 | `torch.matmul(A, B)` | `compile_preshuffle_gemm_a8()` | **Pre-built** |
 | `nn.Linear` | `compile_preshuffle_gemm_a8()` | **Pre-built** |

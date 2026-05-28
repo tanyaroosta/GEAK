@@ -377,19 +377,183 @@ their default mode (training). Check the source kernel: if it does not call
 
 **Training mode** (default -- no `.eval()` call in source kernel):
 - Do NOT fuse BN into conv weights (batch stats change each forward pass)
-- Compute per-channel mean and variance from the current batch in Python:
-  `mean = x.mean(dim=(0, 2, 3))` and `var = x.var(dim=(0, 2, 3), unbiased=False)`
-  (`.mean()` and `.var()` are basic tensor reductions, not forbidden compute ops)
-- Pass weight, bias, mean, var, eps into a custom `@flyc.kernel` which computes
+- Compute per-channel mean and variance using a custom `@flyc.kernel` (see
+  `bn_compute_stats_kernel` below). Reshape input to `(C, N*H*W)` fp32,
+  one block per channel, accumulate sum + sum_sq, block-reduce, compute
+  `mean = sum / count`, `var = sum_sq / count - mean * mean`
+- Pass weight, bias, mean, var, eps into a second `@flyc.kernel` which computes
   scale and shift internally using `fx.math.rsqrt`:
   `scale = arith.mulf(w, fx.math.rsqrt(arith.addf(v, eps)))`,
   `shift = arith.subf(b, arith.mulf(m, scale))`
   then applies `out = arith.addf(arith.mulf(x, scale), shift)` in the same kernel
-- Do NOT compute scale/shift in Python using `torch.sqrt`, `torch.rsqrt`, or
-  tensor methods `.sqrt()`/`.rsqrt()` — these are PyTorch compute ops and must
-  be inside a `@flyc.kernel` as `fx.math.*` equivalents
-- Perform the mean/var reduction in fp32 for numerical stability
+- Do NOT use `torch.sqrt`, `torch.rsqrt`, `.sqrt()`, `.rsqrt()`, `.mean()`,
+  `.var()`, `torch.mean`, or `torch.var` in Python — ALL compute ops MUST be
+  inside a `@flyc.kernel`
+- Perform all reductions in fp32 for numerical stability
 - Use `arith.truncf` to convert fp32 scale/shift to fp16 for the BN apply kernel
+
+### Training-mode BN: batch statistics kernel
+
+Complete example of a `@flyc.kernel` that computes per-channel mean and variance
+from the input tensor. Uses row-wise sum + sum_sq reduction with block-level
+wave-shuffle reduction (same pattern as `build_row_reduce_module`). Input is
+reshaped to `(C, N*H*W)` fp32. One block per channel.
+
+```python
+BLOCK_THREADS = 256
+WARP_SIZE = 64
+
+def build_bn_stats(NHW: int):
+    """Build a BN batch-statistics kernel: per-channel mean and var.
+
+    Input: 2D tensor (C, NHW) fp32 — reshaped from NHWC
+    Output: 1D tensors mean(C,) and var(C,), both fp32
+    One block per channel (row), BLOCK_THREADS threads per block.
+    """
+    from flydsl.runtime.device import get_rocm_arch as get_hip_arch
+    arch = get_hip_arch()
+    RED_SLOTS = max(1, (BLOCK_THREADS + WARP_SIZE - 1) // WARP_SIZE)
+
+    allocator = SmemAllocator(None, arch=arch)
+    f32_bytes = 4
+    # Two independent reduction buffers (sum and sum_sq)
+    red_offset_sum = allocator._align(allocator.ptr, 16)
+    allocator.ptr = red_offset_sum + RED_SLOTS * f32_bytes
+    red_offset_sq = allocator._align(allocator.ptr, 16)
+    allocator.ptr = red_offset_sq + RED_SLOTS * f32_bytes
+
+    inv_nhw = 1.0 / NHW
+
+    @flyc.kernel
+    def bn_stats_kernel(
+        Input: fx.Tensor,      # (C, NHW) fp32
+        MeanOut: fx.Tensor,    # (C,) fp32
+        VarOut: fx.Tensor,     # (C,) fp32
+    ):
+        bid = fx.block_idx.x   # channel index
+        tid = fx.thread_idx.x
+
+        fm_fast = arith.FastMathFlags.fast
+        c_zero_f = arith.constant(0.0, type=T.f32)
+
+        base_ptr = allocator.get_base()
+        s_sum = SmemPtr(base_ptr, red_offset_sum, T.f32, shape=(RED_SLOTS,))
+        s_sq = SmemPtr(base_ptr, red_offset_sq, T.f32, shape=(RED_SLOTS,))
+        s_sum.get()
+        s_sq.get()
+
+        def wave_reduce_add(x):
+            width_i32 = fx.Int32(WARP_SIZE)
+            w = x
+            for _sh_exp in range_constexpr(int(math.log2(WARP_SIZE))):
+                off = fx.Int32(WARP_SIZE // (2 << _sh_exp))
+                peer = w.shuffle_xor(off, width_i32)
+                w = w.addf(peer, fastmath=fm_fast)
+            return w
+
+        def block_reduce_add(val, smem):
+            if RED_SLOTS == 1:
+                return wave_reduce_add(val)
+            lane = tid % WARP_SIZE
+            wave = tid // WARP_SIZE
+            w = wave_reduce_add(val)
+            if lane == fx.Int32(0):
+                smem.store(w, [arith.index_cast(T.index, wave)])
+            gpu.barrier()
+            if wave == fx.Int32(0):
+                in_range = lane < RED_SLOTS
+                lane_safe = in_range.select(lane, fx.Int32(0))
+                v = smem.load([arith.index_cast(T.index, lane_safe)])
+                ww = in_range.select(v, c_zero_f)
+                ww = wave_reduce_add(ww)
+                if lane == fx.Int32(0):
+                    smem.store(ww, [fx.Index(0)])
+            gpu.barrier()
+            return smem.load([fx.Index(0)])
+
+        # Row view for this channel
+        row_in = fx.slice(Input, (bid, None))
+        copy_atom_s = fx.make_copy_atom(fx.UniversalCopy(32), fx.Float32)
+        scalar_reg_ty = fx.MemRefType.get(
+            T.f32, fx.LayoutType.get(1, 1), fx.AddressSpace.Register)
+        scalar_reg_lay = fx.make_layout(1, 1)
+        row_div = fx.logical_divide(row_in, fx.make_layout(1, 1))
+
+        thread_sum = c_zero_f
+        thread_sq = c_zero_f
+
+        for base_idx_int in range_constexpr(0, NHW, BLOCK_THREADS):
+            idx = tid + base_idx_int
+            is_valid = idx < Int32(NHW)
+            idx_safe = is_valid.select(idx, Int32(0))
+
+            view = fx.slice(row_div, (None, idx_safe))
+            r = fx.memref_alloca(scalar_reg_ty, scalar_reg_lay)
+            fx.copy_atom_call(copy_atom_s, view, r)
+            v = fx.memref_load_vec(r)
+            val = vector.extract(v, static_position=[0])
+            safe_val = is_valid.select(val, c_zero_f)
+
+            thread_sum = ArithValue(thread_sum) + safe_val
+            thread_sq = ArithValue(thread_sq) + (ArithValue(safe_val) * safe_val)
+
+        total_sum = block_reduce_add(thread_sum, s_sum)
+        total_sq = block_reduce_add(thread_sq, s_sq)
+
+        if tid == fx.Int32(0):
+            c_inv = arith.constant(inv_nhw, type=T.f32)
+            mean_val = ArithValue(total_sum) * c_inv
+            var_val = ArithValue(total_sq) * c_inv - (mean_val * mean_val)
+
+            vec_ty_1 = T.vec(1, T.f32)
+            out_div_m = fx.logical_divide(MeanOut, fx.make_layout(1, 1))
+            out_div_v = fx.logical_divide(VarOut, fx.make_layout(1, 1))
+            r_out = fx.memref_alloca(scalar_reg_ty, scalar_reg_lay)
+
+            fx.memref_store_vec(vector.from_elements(vec_ty_1, [mean_val]), r_out)
+            fx.copy_atom_call(copy_atom_s, r_out, fx.slice(out_div_m, (None, bid)))
+            fx.memref_store_vec(vector.from_elements(vec_ty_1, [var_val]), r_out)
+            fx.copy_atom_call(copy_atom_s, r_out, fx.slice(out_div_v, (None, bid)))
+
+    @flyc.jit
+    def launch_bn_stats(
+        Input: fx.Tensor, MeanOut: fx.Tensor, VarOut: fx.Tensor,
+        c_in: fx.Int32,
+        stream: fx.Stream = fx.Stream(None),
+    ):
+        allocator.finalized = False
+        ctx = CompilationContext.get_current()
+        with ir.InsertionPoint(ctx.gpu_module_body):
+            allocator.finalize()
+        launcher = bn_stats_kernel(Input, MeanOut, VarOut)
+        launcher.launch(
+            grid=(arith.index_cast(T.index, c_in), 1, 1),
+            block=(BLOCK_THREADS, 1, 1),
+            stream=stream,
+        )
+
+    return launch_bn_stats
+```
+
+Python-side usage for computing BN batch statistics:
+
+```python
+def _compute_bn_stats(self, x_nhwc, device):
+    """Compute per-channel mean/var using FlyDSL kernel (no PyTorch compute ops)."""
+    N, H, W, C = x_nhwc.shape
+    NHW = N * H * W
+    # Reshape to (C, NHW) for row-wise reduction — structural ops only
+    x_2d = x_nhwc.float().reshape(-1, C).T.contiguous()  # (C, NHW) fp32
+
+    if self._bn_stats_fn is None:
+        self._bn_stats_fn = build_bn_stats(NHW)
+
+    mean_out = torch.empty(C, dtype=torch.float32, device=device)
+    var_out = torch.empty(C, dtype=torch.float32, device=device)
+    self._bn_stats_fn(x_2d, mean_out, var_out, C,
+                      stream=torch.cuda.current_stream())
+    return mean_out, var_out
+```
 
 ### Training-mode BN: scale/shift computation kernel
 
@@ -473,13 +637,12 @@ def bn_compute_params_kernel(
     fx.copy_atom_call(copyAtomF16, rShO, fx.slice(tShO, (None, tid)))
 ```
 
-Python-side usage:
+Python-side usage (uses `_compute_bn_stats` from above for mean/var):
 
 ```python
 def _compute_bn_params(self, x_nhwc, weight, bias, device):
-    C = x_nhwc.shape[1]
-    mean_f32 = x_nhwc.float().mean(dim=0)       # (C,) fp32 — allowed reduction
-    var_f32 = x_nhwc.float().var(dim=0, unbiased=False)  # (C,) fp32
+    mean_f32, var_f32 = self._compute_bn_stats(x_nhwc, device)
+    C = mean_f32.shape[0]
 
     scale_out = torch.empty(C, dtype=torch.float16, device=device)
     shift_out = torch.empty(C, dtype=torch.float16, device=device)
@@ -513,5 +676,6 @@ When the pattern is Conv+BN+ReLU, the preferred approach is:
 |-----------|-------------------|----------|
 | `nn.Conv2d` | im2col + preshuffle GEMM (fp16) | `F.unfold` + `compile_preshuffle_gemm_a8` + reshape NCHW. Skip unfold for 1x1 convs. |
 | `F.max_pool2d` | Custom `@flyc.kernel` | `arith.maximumf` over window elements, batch flattened into channels. |
-| `nn.BatchNorm2d` | Custom `@flyc.kernel` (eval) | Pre-compute scale/shift in `__init__`, element-wise apply in forward. Eval mode only. |
+| `nn.BatchNorm2d` (eval) | Custom `@flyc.kernel` | Pre-compute scale/shift in `__init__`, element-wise apply in forward. |
+| `nn.BatchNorm2d` (train) | Two custom `@flyc.kernel`s | `bn_compute_stats_kernel` for mean/var + `bn_compute_params_kernel` for scale/shift. |
 | Conv+BN+ReLU | GEMM + fused BN+ReLU kernel | GEMM for conv, then `@flyc.kernel` applying `max(0, x * scale + shift)`. |

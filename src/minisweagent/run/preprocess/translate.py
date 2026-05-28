@@ -460,6 +460,14 @@ _COMPUTE_OPS_RE = re.compile(
     r")"
 )
 
+# Tensor-method forms of compute ops, e.g. x.sqrt(), (var+eps).rsqrt().
+# Excludes FlyDSL-native prefixes (fx.math.*, arith.*).
+_TENSOR_METHOD_OPS_RE = re.compile(
+    r"(?<!fx\.math)(?<!arith)"
+    r"\.(?:sqrt|rsqrt|exp|log|abs|tanh|sigmoid|pow|sum|mean|var|std|"
+    r"softmax|clamp|norm|cumsum)\s*\("
+)
+
 _INIT_METHOD_RE = re.compile(r"^\s+def\s+(?:__init__|build_model)\s*\(")
 _METHOD_RE = re.compile(r"^\s+def\s+(\w+)\s*\(")
 
@@ -494,6 +502,8 @@ def _scan_compute_fallbacks(code: str) -> dict:
 
         for match in _COMPUTE_OPS_RE.finditer(line):
             fallback_ops.append(match.group(0))
+        for match in _TENSOR_METHOD_OPS_RE.finditer(line):
+            fallback_ops.append(match.group(0).lstrip("."))
 
     unique_ops = sorted(set(fallback_ops))
     return {

@@ -676,6 +676,5 @@ When the pattern is Conv+BN+ReLU, the preferred approach is:
 |-----------|-------------------|----------|
 | `nn.Conv2d` | im2col + preshuffle GEMM (fp16) | `F.unfold` + `compile_preshuffle_gemm_a8` + reshape NCHW. Skip unfold for 1x1 convs. |
 | `F.max_pool2d` | Custom `@flyc.kernel` | `arith.maximumf` over window elements, batch flattened into channels. |
-| `nn.BatchNorm2d` (eval) | Custom `@flyc.kernel` | Pre-compute scale/shift in `__init__`, element-wise apply in forward. |
-| `nn.BatchNorm2d` (train) | Two custom `@flyc.kernel`s | `bn_compute_stats_kernel` for mean/var + `bn_compute_params_kernel` for scale/shift. |
+| `nn.BatchNorm2d` | Two custom `@flyc.kernel`s | `bn_compute_stats_kernel` for mean/var + `bn_compute_params_kernel` for scale/shift. |
 | Conv+BN+ReLU | GEMM + fused BN+ReLU kernel | GEMM for conv, then `@flyc.kernel` applying `max(0, x * scale + shift)`. |

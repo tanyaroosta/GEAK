@@ -144,6 +144,20 @@ class PhaseContext:
     kernel_analysis_md: str | None = None
     evaluation_contract: dict[str, Any] | None = None
 
+    # ── Outputs (DRA, set by DeepResearchPhase when GEAK_DRA_ENABLE=1) ──
+    deep_search_path: str | None = None
+    """Path to ``deep_search.md`` produced by DeepResearchPhase.  The
+    downstream ``task_generator.generate_tasks(deep_search_path=...)``
+    parameter already exists on this branch but is currently not wired
+    by any caller; populating this field is the producer side of that
+    contract.  ``None`` when GEAK_DRA_ENABLE is unset."""
+
+    dra_artifacts: dict[str, str] | None = None
+    """Full set of DRA artifact paths (deep_search_md, synth_records,
+    search_records, read_records, facts_json, questions_json).  Populated
+    by DeepResearchPhase alongside ``deep_search_path``.  ``None`` when
+    DRA did not run."""
+
     split_harness_hint: str | None = None
     """Absolute path to a harness file produced by DiscoveryPhase when
     it detected a merged kernel file (kernel + test logic) and split
@@ -190,6 +204,8 @@ class PhaseContext:
             "commandment_path": self.commandment_path,
             "kernel_analysis_md": self.kernel_analysis_md,
             "evaluation_contract": self.evaluation_contract,
+            "deep_search_path": self.deep_search_path,
+            "dra_artifacts": self.dra_artifacts,
         }
 
 

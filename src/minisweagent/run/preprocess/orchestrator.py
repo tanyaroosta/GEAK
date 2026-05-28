@@ -35,6 +35,7 @@ from typing import Any
 
 from minisweagent.run.preprocess.phases.base import Phase, PhaseContext
 from minisweagent.run.preprocess.phases.baseline import BaselinePhase
+from minisweagent.run.preprocess.phases.deep_research import DeepResearchPhase
 from minisweagent.run.preprocess.phases.discovery import DiscoveryPhase
 from minisweagent.run.preprocess.phases.explore import ExplorePhase
 from minisweagent.run.preprocess.phases.harness import HarnessPhase
@@ -53,6 +54,7 @@ class PreprocessOrchestrator:
             HarnessPhase(),
             BaselinePhase(),
             ExplorePhase(),
+            DeepResearchPhase(),  # opt-in via GEAK_DRA_ENABLE=1
         ]
 
     def run(self, ctx: PhaseContext) -> PhaseContext:

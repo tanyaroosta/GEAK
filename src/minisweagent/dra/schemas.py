@@ -36,12 +36,38 @@ AnswerStatus = Literal["prefer", "deprioritize", "reject", "open"]
 
 
 @dataclass
+class BottleneckHypothesis:
+    """One testable prior about what dominates the kernel's latency.
+
+    Stage 0 emits a LIST of these (2-4) ranked by `prior_weight`. The
+    research pipeline tests ALL of them, not just the leading one --
+    competing hypotheses are first-class and get question budget
+    proportional to their prior_weight, not dismissed pre-emptively.
+
+    Naming convention: hypothesis_id is "H1", "H2", "H3", ... in
+    descending prior_weight order. Questions in Stages 1+2 reference
+    these IDs so the engineering team can trace which hypothesis each
+    question tests.
+    """
+
+    hypothesis_id: str = ""  # "H1", "H2", ... in descending prior_weight order
+    claim: str = ""  # one-line testable assertion of what dominates latency
+    quantitative_basis: str = ""  # the profile numbers backing the claim
+    falsifier_measurement: str = ""  # one rocprof/print that would refute
+    prior_weight: float = 0.0  # 0-1, must sum to 1 across all hypotheses
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class Facts:
     """Compact structured view of the run context (Stage 0 output)."""
 
     kernel_language: str = "unknown"
     kernel_backend: str = "unknown"
     bottleneck_type: str = "unknown"
+    bottleneck_hypotheses: list[BottleneckHypothesis] = field(default_factory=list)
     hot_kernels: list[dict[str, Any]] = field(default_factory=list)
     benchmark_contract: str = ""
     correctness_constraints: list[str] = field(default_factory=list)
@@ -74,6 +100,7 @@ class Question:
     question: str
     search_queries: list[str] = field(default_factory=list)
     rationale: str = ""
+    tests_hypothesis: str = ""  # which Stage-0 hypothesis ID(s) this question tests: "H1", "H2+H3", "cross_cutting", ""
     decision_impact: int = 0  # 0-10
     actionability: int = 0  # 0-10
     kernel_relevance: int = 0  # 0-10

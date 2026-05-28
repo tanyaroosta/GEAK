@@ -39,26 +39,31 @@ _MAX_FILE_CHARS = 40_000
 _MAX_TOTAL_CHARS = 240_000
 _MAX_IMPORT_FILES = 20
 
-# Files we DELIBERATELY exclude from the source pack to keep DRA from
-# overfitting to the benchmark contract.
+# Anti-benchmark-overfit defense was originally implemented by EXCLUDING
+# test_kernel_harness.py and config.yaml from the source pack (commit
+# 9bf4dcbc, "harness exclusion"). That approach hid load-bearing context:
+# DRA could not see which shapes were timed, where the timing window
+# started/stopped, which functions config.yaml flagged as the optimization
+# targets, or architecture notes the task author specifically called out
+# (e.g. "stage1 is HIP ASM, do NOT modify it"). Recommendations became
+# shape-blind and DRA's blindspot loop spent ~63% of its question budget
+# on questions like "what does test_kernel_harness.py measure?" -- web
+# searches that could not answer because the answer was on local disk.
 #
-# The test harness and the task contract describe how this kernel will be
-# *measured* (which shapes are timed, what tolerance the correctness check
-# uses, how baseline comparison is done). DRA's job is to optimize the
-# kernel for what it conceptually computes -- not to discover harness-side
-# tricks ("we only ever call --benchmark with these 24 shapes, so let's
-# specialize the kernel for those exact dims and noop everything else").
-# The deterministic baseline metrics (us, top kernels by %, L2 hit, HBM
-# util) ARE included via _render_performance_context -- those tell DRA
-# what to optimize for without revealing the test grid.
-_FORBIDDEN_PATTERNS = (
-    "test_kernel_harness",   # the benchmark/correctness driver
-    "test_kernel_harness.py",
-    "config.yaml",            # the per-task contract (grid + tolerance)
-    "config.yml",
-    "task_contract.yaml",
-    "task_contract.yml",
-)
+# The anti-overfit defense now lives downstream in the prompts:
+#   - PORTFOLIO_PROMPT has an explicit "no shape-specialization" rule and
+#     a "no benchmark-window gaming" rule under "Strict don'ts".
+#   - BLINDSPOT_PROMPT explicitly flags benchmark-overfit risk as a
+#     legitimate blindspot category.
+#   - QUESTIONS_PROMPT tells the LLM the pack contains harness + config
+#     so it does not waste budget asking the web about local facts.
+#
+# Including the harness + config lets DRA cite shapes when calibrating
+# expected_upside ("wins on long-seq decode, which the harness DOES time"),
+# cite the timing window when ruling out window-gaming directions, and
+# obey explicit architecture constraints from the task author. The
+# defense moved from blindness to an explicit rule the LLM must obey.
+_FORBIDDEN_PATTERNS: tuple[str, ...] = ()
 
 
 def _is_forbidden(path: Path) -> bool:
@@ -103,6 +108,22 @@ def build_source_pack(
         "CMakeLists.txt",
     ):
         _add(files, "Benchmark/build file", repo_root / rel)
+
+    # Test harness + per-task contract files. These were excluded by
+    # the May 9 "harness exclusion" patch (commit 9bf4dcbc) on
+    # anti-benchmark-overfit grounds; that defense now lives in
+    # PORTFOLIO_PROMPT/BLINDSPOT_PROMPT instead, and including these
+    # files lets DRA cite shapes, timing-window structure, and
+    # target_kernel_functions when calibrating expected_upside.
+    for rel in (
+        "test_kernel_harness.py",
+        "test_kernel_harness",
+        "config.yaml",
+        "config.yml",
+        "task_contract.yaml",
+        "task_contract.yml",
+    ):
+        _add(files, "Test harness / task contract", repo_root / rel)
 
     src_dir = repo_root / "src"
     if src_dir.exists():

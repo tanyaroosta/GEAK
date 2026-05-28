@@ -44,6 +44,7 @@ from minisweagent.dra.mcp_fetch import aclose_all as _close_mcp
 from minisweagent.dra.schemas import (
     Answer,
     BlindSpot,
+    BottleneckHypothesis,
     DeepSearchArtifact,
     Direction,
     DirectionConfidence,
@@ -205,6 +206,15 @@ async def _run_dra_async(
         facts = await asyncio.to_thread(
             _stage0_extract_facts, model, evidence, budget, inputs.output_dir
         )
+        _persist_facts(facts, inputs.output_dir)
+        if facts.bottleneck_hypotheses:
+            logger.info(
+                "[DRA] Stage 0 emitted %d hypotheses (weights=%s)",
+                len(facts.bottleneck_hypotheses),
+                [f"{h.hypothesis_id}={h.prior_weight:.2f}" for h in facts.bottleneck_hypotheses],
+            )
+            for h in facts.bottleneck_hypotheses:
+                logger.info("[DRA]   %s (w=%.2f): %s", h.hypothesis_id, h.prior_weight, h.claim[:160])
         source_pack_text = evidence.read_source_pack()
 
         logger.info(
@@ -223,6 +233,8 @@ async def _run_dra_async(
         )
         stats.questions_asked = len(questions)
         logger.info("[DRA] Selected %d ranked questions", len(questions))
+        _persist_questions(questions, facts, inputs.output_dir)
+        _log_question_allocation(questions, facts)
 
         logger.info(
             "[DRA] Stages 3+4: per-question open-search research + synthesis "
@@ -408,6 +420,7 @@ def _stage12_generate_and_rank_questions(
                 question=str(q.get("question", "")).strip(),
                 search_queries=_str_list(q.get("search_queries"))[:5],
                 rationale=str(q.get("rationale", "")).strip(),
+                tests_hypothesis=_normalize_tests_hypothesis(q.get("tests_hypothesis")),
                 decision_impact=int(q.get("decision_impact", 0) or 0),
                 actionability=int(q.get("actionability", 0) or 0),
                 kernel_relevance=int(q.get("kernel_relevance", 0) or 0),
@@ -418,6 +431,126 @@ def _stage12_generate_and_rank_questions(
     questions = [q for q in questions if q.question]
     questions.sort(key=lambda q: q.rank_score, reverse=True)
     return questions[:max_questions]
+
+
+def _normalize_tests_hypothesis(value: Any) -> str:
+    """Coerce the LLM's hypothesis tag into a canonical form.
+
+    Accepts: "H1", "H1+H2", "cross_cutting", "H1,H2", ["H1","H2"], etc.
+    Returns a canonical "H1" / "H1+H2" / "cross_cutting" / "" string.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        ids = [str(v).strip().upper() for v in value if v]
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return ""
+        if s.lower() in ("cross_cutting", "cross-cutting", "crosscutting"):
+            return "cross_cutting"
+        # Split on common separators
+        parts = re.split(r"[\s,+/&]+", s.upper())
+        ids = [p for p in parts if re.fullmatch(r"H[1-9]", p)]
+    else:
+        return ""
+    ids = sorted(set(ids))
+    if not ids:
+        return ""
+    if len(ids) == 1:
+        return ids[0]
+    if len(ids) >= 3:
+        return "cross_cutting"
+    return "+".join(ids)
+
+
+def _log_question_allocation(questions: list[Question], facts: Facts) -> None:
+    """Emit a one-line allocation summary to the run log.
+
+    Format: "[DRA] question allocation: expected H1=7 H2=4 H3=3 H4=2 |
+             actual H1=7 H2=3 H3=4 H4=1 +1 cross_cutting (1 untagged)"
+    """
+    if not facts.bottleneck_hypotheses:
+        return
+    n_q = len(questions)
+    priors = {h.hypothesis_id: h.prior_weight for h in facts.bottleneck_hypotheses}
+    expected = {hid: round(n_q * w) for hid, w in priors.items()}
+    actual: dict[str, int] = {}
+    untagged = 0
+    cross = 0
+    for q in questions:
+        tag = q.tests_hypothesis
+        if not tag:
+            untagged += 1
+            continue
+        if tag == "cross_cutting" or "+" in tag:
+            cross += 1
+            continue
+        actual[tag] = actual.get(tag, 0) + 1
+    exp_str = " ".join(f"{hid}={expected[hid]}" for hid in priors)
+    act_str = " ".join(f"{hid}={actual.get(hid, 0)}" for hid in priors)
+    logger.info(
+        "[DRA] question allocation: expected %s | actual %s + %d cross-cutting (%d untagged)",
+        exp_str,
+        act_str,
+        cross,
+        untagged,
+    )
+
+
+def _persist_questions(
+    questions: list[Question],
+    facts: Facts,
+    out_dir: Path | None,
+) -> None:
+    """Write Stage 1+2 questions to questions.json with allocation summary.
+
+    The companion summary block makes the audit one-glance:
+    "expected H1=7 H2=4 H3=3 H4=2 ; actual H1=7 H2=3 H3=4 H4=1 cross=1"
+    """
+    if out_dir is None:
+        return
+    try:
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        priors = {h.hypothesis_id: h.prior_weight for h in facts.bottleneck_hypotheses}
+        n_q = len(questions)
+        expected = {hid: round(n_q * w) for hid, w in priors.items()}
+        actual: dict[str, int] = {}
+        untagged = 0
+        for q in questions:
+            tag = q.tests_hypothesis
+            if not tag:
+                untagged += 1
+                continue
+            actual[tag] = actual.get(tag, 0) + 1
+        # Roll up cross-cutting tags into per-hypothesis "touched" counts
+        # so an engineer can see "H2 was tested by N questions (1 dedicated +
+        # M cross-cutting)" without parsing the breakdown manually.
+        per_h_touched: dict[str, int] = {hid: 0 for hid in priors}
+        for tag, count in actual.items():
+            if tag == "cross_cutting":
+                # cross_cutting touches all hypotheses
+                for hid in priors:
+                    per_h_touched[hid] += count
+            else:
+                for hid in tag.split("+"):
+                    if hid in per_h_touched:
+                        per_h_touched[hid] += count
+        out = {
+            "n_questions": n_q,
+            "priors": priors,
+            "expected_allocation": expected,
+            "actual_tag_counts": actual,
+            "per_hypothesis_questions_touching": per_h_touched,
+            "untagged": untagged,
+            "questions": [q.to_dict() for q in questions],
+        }
+        (Path(out_dir) / "questions.json").write_text(
+            json.dumps(out, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[DRA] failed to persist questions.json: %s", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -758,8 +891,8 @@ def _render_hits_for_triage(hits: list[UnifiedHit], max_hits: int = 20) -> str:
 # ---------------------------------------------------------------------------
 
 
-_PORTFOLIO_MIN = 8
-_PORTFOLIO_MAX = 12
+_PORTFOLIO_MIN = 6
+_PORTFOLIO_MAX = 9
 
 
 def _stage7_final_synthesis(
@@ -1231,6 +1364,29 @@ def _render_deep_search_md(artifact: DeepSearchArtifact) -> str:
     lines: list[str] = []
     lines.append("# Deep Search\n")
     lines.append(f"_Generated: {artifact.timestamp}_\n")
+
+    hypotheses = artifact.facts.bottleneck_hypotheses
+    if hypotheses:
+        lines.append(
+            f"## Initial Hypotheses ({len(hypotheses)}, Stage 0 priors, before research)\n"
+        )
+        lines.append(
+            "_DRA's testable beliefs about what is actually slow, formed by "
+            "reading the source pack and profile only. The {n}-question "
+            "research budget below was allocated across these hypotheses "
+            "proportional to `prior_weight`. The Research Summary directly "
+            "below is the posterior -- which hypothesis (or combination) "
+            "survived the research._\n".format(n=len(artifact.questions))
+        )
+        for h in hypotheses:
+            lines.append(f"### {h.hypothesis_id} (prior_weight = {h.prior_weight:.2f})\n")
+            if h.claim:
+                lines.append(f"- **Claim:** {h.claim}")
+            if h.quantitative_basis:
+                lines.append(f"- **Quantitative basis:** {h.quantitative_basis}")
+            if h.falsifier_measurement:
+                lines.append(f"- **Falsifier:** {h.falsifier_measurement}")
+            lines.append("")
 
     lines.append("## Research Summary\n")
     lines.append((artifact.intro or "_No summary produced._").rstrip() + "\n")
@@ -1764,6 +1920,7 @@ def _facts_from_payload(payload: dict[str, Any]) -> Facts:
         kernel_language=str(payload.get("kernel_language", "unknown")),
         kernel_backend=str(payload.get("kernel_backend", "unknown")),
         bottleneck_type=str(payload.get("bottleneck_type", "unknown")),
+        bottleneck_hypotheses=_hypotheses_from_payload(payload),
         hot_kernels=[h for h in (payload.get("hot_kernels") or []) if isinstance(h, dict)],
         benchmark_contract=str(payload.get("benchmark_contract", "")),
         correctness_constraints=_str_list(payload.get("correctness_constraints")),
@@ -1772,6 +1929,94 @@ def _facts_from_payload(payload: dict[str, Any]) -> Facts:
         likely_targets=_clean_likely_targets(payload.get("likely_targets")),
         notes=str(payload.get("notes", "")),
     )
+
+
+def _persist_facts(facts: Facts, out_dir: Path | None) -> None:
+    """Write the Stage-0 Facts (including hypotheses) to facts.json."""
+    if out_dir is None:
+        return
+    try:
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        (Path(out_dir) / "facts.json").write_text(
+            json.dumps(facts.to_dict(), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[DRA] failed to persist facts.json: %s", exc)
+
+
+def _hypotheses_from_payload(payload: dict[str, Any]) -> list[BottleneckHypothesis]:
+    """Tolerant parser for the Stage-0 hypotheses list.
+
+    Accepts:
+      - new plural form: payload["bottleneck_hypotheses"] = [ {...}, {...} ]
+      - old singular form: payload["bottleneck_hypothesis"] = {...} (with
+        possibly a `competing_hypotheses: [str]` field). Upgrades singular
+        + competing strings into a list of structured hypotheses, with the
+        leading hypothesis at H1 (weight 0.6) and each competing string
+        as H{n} (weight equal-share of the remaining 0.4).
+      - string fallback: payload["bottleneck_hypothesis"] = "claim text"
+        becomes a single hypothesis H1 with weight 1.0.
+
+    Always assigns hypothesis_id "H1", "H2", ... in input order and
+    normalizes weights to sum to 1.0 if the model returned weights that
+    do not sum (or returned no weights at all).
+    """
+    raw: list[Any] = []
+
+    plural = payload.get("bottleneck_hypotheses")
+    if isinstance(plural, list) and plural:
+        raw = list(plural)
+
+    if not raw:
+        singular = payload.get("bottleneck_hypothesis")
+        if isinstance(singular, dict):
+            raw = [singular]
+            for ch in _str_list(singular.get("competing_hypotheses"))[:3]:
+                raw.append({"claim": ch})
+        elif isinstance(singular, str) and singular.strip():
+            raw = [{"claim": singular.strip()}]
+
+    out: list[BottleneckHypothesis] = []
+    for item in raw[:4]:  # cap at 4 hypotheses
+        if isinstance(item, dict):
+            out.append(BottleneckHypothesis(
+                claim=str(item.get("claim", "")).strip(),
+                quantitative_basis=str(item.get("quantitative_basis", "")).strip(),
+                falsifier_measurement=str(item.get("falsifier_measurement", "")).strip(),
+                prior_weight=_safe_float(item.get("prior_weight")),
+            ))
+        elif isinstance(item, str) and item.strip():
+            out.append(BottleneckHypothesis(claim=item.strip()))
+
+    out = [h for h in out if h.claim]
+
+    if out:
+        # Normalize weights to sum to 1; if the model emitted no weights at
+        # all, fall back to a geometric default (0.5, 0.25, 0.15, 0.1) so
+        # downstream allocation still has a signal.
+        total = sum(h.prior_weight for h in out)
+        if total > 0:
+            for h in out:
+                h.prior_weight = h.prior_weight / total
+        else:
+            defaults = [0.5, 0.25, 0.15, 0.1][:len(out)]
+            d_total = sum(defaults)
+            for h, d in zip(out, defaults):
+                h.prior_weight = d / d_total
+
+        # Sort by prior_weight desc, then re-assign hypothesis_id H1.. in order.
+        out.sort(key=lambda h: h.prior_weight, reverse=True)
+        for i, h in enumerate(out, start=1):
+            h.hypothesis_id = f"H{i}"
+    return out
+
+
+def _safe_float(v: Any) -> float:
+    try:
+        return float(v) if v is not None else 0.0
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _str_list(value: Any) -> list[str]:

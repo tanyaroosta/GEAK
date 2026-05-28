@@ -102,13 +102,84 @@ FACTS_PROMPT = (
         {round_evaluations}
 
         Return compact JSON with keys:
-        kernel_language, kernel_backend, bottleneck_type, hot_kernels,
-        benchmark_contract, correctness_constraints, prior_successes,
-        prior_failures, likely_targets, notes.
+        kernel_language, kernel_backend, bottleneck_type,
+        bottleneck_hypotheses, hot_kernels, benchmark_contract,
+        correctness_constraints, prior_successes, prior_failures,
+        likely_targets, notes.
 
-        In `notes`, emphasize kernel-specific reasoning the questions stage
-        will need: hidden constraints, suspicious assumptions, and the
-        optimization levers a literature search should investigate.
+        ## bottleneck_hypotheses (REQUIRED, plural, structured)
+
+        These are your PRIOR beliefs about what is actually slow, formed
+        by reading the source pack and the profile ONLY -- before any
+        web research happens. The downstream question pipeline will test
+        ALL of them, allocating research budget proportional to their
+        prior_weight.
+
+        CRITICAL: emit 2-4 hypotheses, NOT one. Real kernel optimization
+        is rarely a single-bottleneck story -- multiple mechanisms
+        compete for the dominant share, and the profile is often
+        ambiguous between them. A single-hypothesis prior biases the
+        question generator toward confirming it; emitting alternatives
+        as first-class testable hypotheses lets the research actually
+        falsify the leading bet when it deserves to be falsified.
+
+        Each hypothesis object has these fields:
+
+          - `hypothesis_id`: "H1", "H2", "H3", "H4" -- assigned in
+            DESCENDING order of prior_weight. H1 is your leading bet,
+            H2 is the strongest alternative, etc.
+
+          - `claim`: ONE sentence (under 30 words). The testable
+            assertion about what dominates latency. Be specific:
+              BAD : "kernel is compute-bound"
+              GOOD: "MXFP4 quant VALU (~6000 cycles/tile) dominates
+                    dot_scaled MFMA (~256 cycles/tile) by ~24x in the
+                    inner K-loop"
+
+          - `quantitative_basis`: ONE sentence (under 35 words). The
+            profile numbers / source-code observations that support the
+            claim. Cite actual numbers from profile.json or actual
+            constants from kernel.py.
+
+          - `falsifier_measurement`: ONE sentence (under 25 words). The
+            single measurement that would refute the claim if it came
+            back the wrong way. e.g. "rocprof SQ_INSTS_VALU /
+            SQ_INSTS_MFMA ratio < 5 would falsify VALU-dominance".
+
+          - `prior_weight`: a number in [0,1] expressing your prior
+            confidence. Weights across all hypotheses MUST sum to 1.0.
+            Typical distributions:
+              strong leading bet  : [0.6, 0.25, 0.15]
+              two-way contender   : [0.45, 0.4, 0.15]
+              genuine uncertainty : [0.35, 0.3, 0.2, 0.15]
+            If you find yourself wanting to put >0.7 on H1, you are
+            probably under-weighting alternatives -- the profile is
+            rarely that decisive before research.
+
+        ## What NOT to do with hypotheses
+
+          - Do NOT dismiss alternative hypotheses with "but the profile
+            says X". The profile is INPUT to the hypothesis, not
+            arbitration between them. If H2 is dismissed by the profile
+            alone, it is not a real competing hypothesis; drop it and
+            think of a real alternative.
+          - Do NOT emit only one hypothesis with weight 1.0 unless the
+            profile is genuinely unambiguous (e.g. a single kernel takes
+            99% of runtime and is clearly VALU-bound by visible
+            instruction count). In that case still emit a 2nd
+            hypothesis weighted 0.05-0.15 about a non-obvious failure
+            mode (benchmark-overfit, harness-attribution-bug, ...) --
+            the research will need to rule those out.
+          - Do NOT make the alternatives trivial restatements of H1.
+            Each hypothesis should propose a DIFFERENT MECHANISM
+            (compute vs memory vs sync vs launch vs harness-bug) or a
+            DIFFERENT LOCATION (this kernel vs upstream wrapper vs
+            outside the timing window).
+
+        In `notes`, emphasize kernel-specific reasoning the questions
+        stage will need: hidden constraints, suspicious assumptions,
+        and the optimization levers a literature search should
+        investigate.
         """
     )
 )
@@ -127,6 +198,67 @@ QUESTIONS_PROMPT = (
         Generate the research questions a senior GPU kernel scientist would
         investigate before writing the best possible optimized version of
         this exact kernel.
+
+        ## Hypothesis-driven allocation (READ FIRST)
+
+        Stage 0 emitted a list of 2-4 ranked bottleneck hypotheses (see
+        `facts.bottleneck_hypotheses` below). Your question budget of
+        {max_questions} MUST be ALLOCATED ACROSS THESE HYPOTHESES,
+        proportional to each hypothesis's `prior_weight`. The leading
+        hypothesis (H1) gets the most questions; alternatives (H2, H3,
+        ...) get proportionally fewer but ARE NOT IGNORED. Specifically:
+
+          - For EACH hypothesis Hi, generate questions whose answers
+            would either CONFIRM Hi (find supporting external evidence)
+            or FALSIFY Hi (use the hypothesis's `falsifier_measurement`
+            as a starting point).
+          - Reserve 2-3 questions as CROSS-CUTTING DISCRIMINATORS --
+            questions whose answer would distinguish between H1 and H2
+            (e.g. "if H1 is true we should see X in the profile but if
+            H2 is true we should see Y; which does the literature
+            predict for kernels of this class?").
+
+        ## REQUIRED tagging fields per question
+
+        Every question object you emit MUST include these two fields so
+        the engineering team can audit the allocation programmatically:
+
+          - `tests_hypothesis`: a STRING naming the hypothesis ID(s)
+            this question tests. Allowed values:
+              "H1"  -- tests a single hypothesis (confirm or falsify)
+              "H2"  -- ditto
+              "H3"  -- ditto
+              "H4"  -- ditto
+              "H1+H2"  -- cross-cutting discriminator between two
+              "H1+H3"  -- cross-cutting between H1 and H3, etc.
+              "cross_cutting" -- if the question tests >2 hypotheses
+                                 or general-purpose discrimination
+            DO NOT leave this field blank. If you cannot pick a
+            hypothesis, the question is too generic and should be
+            replaced with one that has a clear hypothesis target.
+
+          - `rationale`: ONE sentence (under 25 words). Plain prose
+            explaining what the answer would do to the hypothesis. e.g.
+            "tests H1: confirms VALU dominance via published MXFP4 quant
+            cycle counts" or "discriminates H1 vs H2: literature
+            answer reveals which mechanism kernel-class profiles
+            typically exhibit".
+
+        Example budget allocation for {max_questions}=16 with prior
+        weights [0.5, 0.3, 0.15, 0.05]:
+          - H1 (weight 0.5)  -> 7-8 questions
+          - H2 (weight 0.3)  -> 4-5 questions
+          - H3 (weight 0.15) -> 2 questions
+          - H4 (weight 0.05) -> 1 question
+          - cross-cutting    -> 2-3 questions
+          (rough numbers; exactness is not required, proportionality is)
+
+        WHY this matters: a single-hypothesis question budget produces
+        a portfolio that only knows how to optimize for ONE assumed
+        bottleneck. If H1 turns out wrong, the entire portfolio is
+        misaimed. Allocating questions across hypotheses produces a
+        portfolio that can pivot when the research evidence updates the
+        posterior.
 
         Each question must:
           - Expose a DECISION-CHANGING knowledge gap. If the answer goes one
@@ -595,26 +727,31 @@ PORTFOLIO_PROMPT = (
 
         Return ONE JSON object with these top-level keys:
 
-          - `intro`: 2-3 sentences (under 80 words). What kind of
+          - `intro`: 2-3 sentences (under 60 words). What kind of
             bottleneck this kernel has, what kinds of directions came
             out, what the team should keep in mind while picking. NO
             "Bottom Line", NO "one bet" framing. Plain ASCII, no
             markdown.
           - `directions`: array of Direction objects (schema above),
-            sorted by rank_score DESCENDING.
-          - `open_measurements`: array of short strings (under 20 words
-            each). Measurements / source inspections that would let the
-            team re-rank or merge directions.
-          - `rejected_directions`: array of short strings (under 25
+            sorted by rank_score DESCENDING. At MOST {max_directions}
+            entries; {min_directions} is the floor.
+          - `open_measurements`: AT MOST 5 short strings (under 18
+            words each). Measurements / source inspections that would
+            let the team re-rank or merge directions.
+          - `rejected_directions`: AT MOST 5 short strings (under 20
             words each). Ideas ruled out + one-line reason.
 
-        ## OUTPUT BUDGET (strict)
-        Total response MUST stay UNDER 11000 characters. If you cannot
-        fit {max_directions} directions in budget, return FEWER ({min_directions}
-        is the floor) of the highest-ranked ones. A well-formed object
-        with 8 tight directions beats a truncated object with 12. The
-        per-field caps above are not suggestions; if you find yourself
-        going over, REWRITE that direction more tersely or drop it.
+        ## OUTPUT BUDGET (binding)
+        Your total response MUST be UNDER 11000 characters. A complete,
+        well-formed JSON object with {min_directions} tight directions
+        is INFINITELY better than a truncated object with {max_directions}.
+
+        Self-check before emitting: if your draft is over 10000 chars,
+        DROP the lowest-ranked direction(s) and retry until it fits.
+        Do NOT shorten by removing JSON keys, by abbreviating cryptically,
+        or by merging fields -- drop whole directions instead. The
+        per-field word caps above are HARD; if a field is over its cap,
+        rewrite it more tersely BEFORE choosing what to keep.
 
         Return ONE JSON object. No prose outside JSON, no code fences,
         no preamble, no closing remarks.

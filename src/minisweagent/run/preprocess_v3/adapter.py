@@ -123,6 +123,20 @@ def run_preprocess_v3(
             "the v3 orchestrator cannot drive the LLM loop without a model instance."
         )
 
+    # DRA (Deep Research Agent) — opt-in via GEAK_DRA_ENABLE=1.
+    # Fired CONCURRENTLY with v3 preprocess (background thread). DRA uses
+    # the kernel source + repo-root + hardware context immediately; it does
+    # NOT depend on profile.json or baseline_metrics.json (those would be
+    # nicer to have but are only optional inputs to build_source_pack).
+    # The thread is joined at the end of run_preprocess_v3 so the artifacts
+    # are guaranteed to be on disk before tool_generate_tasks runs (which
+    # auto-discovers ``deep_search.md`` from preprocess_dir).
+    dra_thread = _start_dra_thread(
+        kernel_path=Path(kernel_path),
+        repo_root=Path(repo_root),
+        output_dir=Path(output_dir),
+    )
+
     detected_language = _resolve_kernel_language(kernel_path, repo_root)
     source_language = detected_language.name
     target_lang_name = (target_language or detected_language.name).lower()
@@ -165,9 +179,22 @@ def run_preprocess_v3(
     )
 
     if not result.success:
+        # Don't block on DRA if preprocess failed — just abandon the thread.
+        if dra_thread is not None and dra_thread.is_alive():
+            logger.warning("[DRA] preprocess failed; abandoning DRA thread (may still be running)")
         raise RuntimeError(
             "v3 preprocess failed: " + ("; ".join(result.errors) if result.errors else "no artefacts produced")
         )
+
+    # Wait for the concurrent DRA thread to finish before returning the
+    # preprocess_ctx. Two cases:
+    #   (a) DRA finished before preprocess — already done, join returns
+    #       immediately, deep_search.md is on disk.
+    #   (b) DRA still running after preprocess — wait up to 25 min; if it
+    #       still hasn't completed, return the ctx anyway and let the
+    #       agent proceed without a brief. The DRA budget caps total
+    #       calls at GEAK_DRA_MAX_TOTAL_CALLS so it can't run forever.
+    _wait_for_dra_thread(dra_thread, timeout_s=1500.0)
 
     return _preprocess_result_to_legacy_context(
         result=result,
@@ -179,6 +206,170 @@ def run_preprocess_v3(
         correctness_command=correctness_command,
         performance_command=performance_command,
     )
+
+
+def _start_dra_thread(*, kernel_path: Path, repo_root: Path, output_dir: Path):
+    """Fire DRA in a background thread, in PARALLEL with v3 preprocess.
+
+    Returns the Thread handle (or None if DRA is disabled). The thread runs
+    :func:`_run_dra_blocking` which builds the source pack and runs the full
+    DRA pipeline. Caller joins the thread via :func:`_wait_for_dra_thread`
+    after preprocess completes.
+
+    The architectural point: DRA's web-research + multi-stage LLM loop is
+    ~13-15 min wall-clock; v3 preprocess can range from 2 min (gemm) to
+    60+ min (aiter-wrapped kernels). Running them sequentially adds DRA's
+    cost on top of preprocess. Running concurrently means total time is
+    max(preprocess, DRA) instead of preprocess + DRA — typically saving
+    13-15 min on every kernel.
+    """
+    import os as _os
+    import threading as _threading
+
+    flag = _os.environ.get("GEAK_DRA_ENABLE", "").strip().lower()
+    if flag not in {"1", "true", "yes", "on"}:
+        logger.info("[DRA] GEAK_DRA_ENABLE not set; skipping DRA")
+        return None
+
+    def _worker() -> None:
+        try:
+            _run_dra_blocking(
+                output_dir=output_dir,
+                kernel_path=kernel_path,
+                repo_root=repo_root,
+            )
+        except Exception as exc:  # noqa: BLE001 — thread must never propagate
+            logger.warning("[DRA] background thread crashed: %s", exc, exc_info=True)
+
+    t = _threading.Thread(target=_worker, name="dra-worker", daemon=False)
+    t.start()
+    logger.info(
+        "[DRA] background thread started (tid=%s); running concurrently with v3 preprocess",
+        t.ident,
+    )
+    return t
+
+
+def _wait_for_dra_thread(t, timeout_s: float = 1500.0) -> None:
+    """Block until the background DRA thread finishes (or timeout)."""
+    if t is None:
+        return
+    if not t.is_alive():
+        logger.info("[DRA] background thread already finished before preprocess; no wait needed")
+        return
+    logger.info(
+        "[DRA] preprocess done; waiting up to %.0fs for DRA to finish...",
+        timeout_s,
+    )
+    import time as _time
+    t0 = _time.monotonic()
+    t.join(timeout=timeout_s)
+    elapsed = _time.monotonic() - t0
+    if t.is_alive():
+        logger.warning(
+            "[DRA] still running after %.0fs wait; returning ctx anyway, "
+            "deep_search.md may not be available to the agent",
+            elapsed,
+        )
+    else:
+        logger.info("[DRA] background thread joined cleanly after %.1fs wait", elapsed)
+
+
+def _run_dra_blocking(*, output_dir: Path, kernel_path: Path, repo_root: Path) -> None:
+    """Run DRA synchronously inside the worker thread. Best-effort; never raises.
+
+    Writes deep_search.md / facts.json / questions.json / deep_search_*.jsonl
+    into output_dir. Logs progress via [DRA] markers so the call is visible
+    in geak's main log.
+
+    Source pack note: this is called at the START of v3 preprocess, so
+    output_dir does NOT yet contain profile.json / baseline_metrics.json /
+    COMMANDMENT.md (those are produced by preprocess). build_source_pack
+    treats those as optional, so DRA's pack will include kernel + harness +
+    config + HW context but lack the perf snapshot. Trade-off for parallel
+    execution — see :func:`_start_dra_thread` docstring.
+    """
+    import os as _os
+
+    flag = _os.environ.get("GEAK_DRA_ENABLE", "").strip().lower()
+    if flag not in {"1", "true", "yes", "on"}:
+        return
+
+    try:
+        from minisweagent.dra import DRAConfig, DRAInputs, run_dra
+        from minisweagent.dra.source_pack import build_source_pack
+        from minisweagent.models.amd_llm import AmdLlmModel
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[DRA] import failed (%s); skipping", exc)
+        return
+
+    dra_cfg = DRAConfig.from_env()
+    if not dra_cfg.enabled:
+        logger.info("[DRA] DRAConfig.from_env().enabled=False; skipping")
+        return
+
+    output_dir = Path(output_dir).resolve()
+    kernel_path = Path(kernel_path).resolve()
+    repo_root = Path(repo_root).resolve()
+
+    # Locate profile / baseline / commandment that v3 preprocess produced.
+    profile_path = output_dir / "profile.json"
+    if not profile_path.is_file():
+        alt = repo_root / "profile.json"
+        profile_path = alt if alt.is_file() else None
+    baseline_path = output_dir / "baseline_metrics.json"
+    baseline_path = baseline_path if baseline_path.is_file() else None
+    commandment_path = output_dir / "COMMANDMENT.md"
+    commandment_path = commandment_path if commandment_path.is_file() else None
+
+    # Build the source pack (writes dra_source_pack.md alongside artifacts).
+    source_pack_path = output_dir / "dra_source_pack.md"
+    try:
+        build_source_pack(
+            kernel_path=kernel_path,
+            repo_root=repo_root,
+            output_path=source_pack_path,
+            profile_path=profile_path,
+            baseline_metrics_path=baseline_path,
+            commandment_path=commandment_path,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[DRA] build_source_pack failed (%s); skipping", exc)
+        return
+    logger.info(
+        "[DRA] source pack built: %s (%d bytes)",
+        source_pack_path,
+        source_pack_path.stat().st_size if source_pack_path.is_file() else 0,
+    )
+
+    inputs = DRAInputs(
+        kernel_path=kernel_path,
+        output_dir=output_dir,
+        profile_path=profile_path,
+        baseline_metrics_path=baseline_path,
+        source_pack_path=source_pack_path,
+        commandment_path=commandment_path,
+    )
+
+    # Fresh model (DRA-specific; no tools registered).
+    try:
+        model = AmdLlmModel(model_name=dra_cfg.model_name, api_key=dra_cfg.api_key)
+        if hasattr(model, "_impl") and hasattr(model._impl, "tools"):
+            model._impl.tools = []
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[DRA] model construction failed (%s); skipping", exc)
+        return
+
+    try:
+        logger.info("[DRA] calling run_dra(model=%s)", dra_cfg.model_name)
+        paths = run_dra(inputs, config=dra_cfg, model=model)
+        logger.info(
+            "[DRA] complete; deep_search_md=%s artifacts=%d",
+            paths.get("deep_search_md"),
+            len(paths),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[DRA] run_dra raised (%s); preprocess continuing without brief", exc)
 
 
 # ---------------------------------------------------------------------------

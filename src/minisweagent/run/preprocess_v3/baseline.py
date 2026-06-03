@@ -202,6 +202,19 @@ def _build_env(
     if work_dir is not None:
         existing = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{work_dir}:{existing}" if existing else str(work_dir)
+        # Contract-compliant harnesses resolve EVERY repo path — including the
+        # ``.cu`` source they compile and the build dir — from
+        # ``os.environ['GEAK_WORK_DIR']`` (see kernel_languages/contract.py and
+        # the harness templates). Export it (and ``GEAK_GPU_DEVICE``) so the
+        # deterministic baseline/profile gate exercises the harness under the
+        # SAME contract the harness-verifier validated it with. Without this a
+        # compiled (HIP/CUDA) harness falls back to its own output directory and
+        # raises ``FileNotFoundError`` locating the source — failing the gate on
+        # a perfectly valid kernel. Triton/Python harnesses only survived because
+        # they import via ``PYTHONPATH`` (set just above). ``setdefault`` keeps
+        # any value an outer caller already pinned (e.g. postprocess eval, A/B).
+        env.setdefault("GEAK_WORK_DIR", str(work_dir))
+        env.setdefault("GEAK_GPU_DEVICE", str(gpu_id))
     env["HIP_VISIBLE_DEVICES"] = str(gpu_id)
     env["PYTHONUNBUFFERED"] = "1"
     if extra:

@@ -358,6 +358,44 @@ def _ensure_preprocess_subagent_sandbox(agent: PreprocessOrchestratorAgent) -> t
     return sandbox_root.resolve(), env
 
 
+def _resolve_gate_work_dir(agent: PreprocessOrchestratorAgent, work_dir: str | None) -> Path | None:
+    """Resolve (and publish) the worktree the baseline/profile gate must use.
+
+    A contract-compliant harness resolves every repo path — including the
+    ``.cu`` source it compiles — from ``os.environ['GEAK_WORK_DIR']``. The
+    deterministic ``collect_baseline`` / ``collect_profile`` gates historically
+    ran the harness WITHOUT exporting that var (only ``GEAK_REPO_ROOT`` was
+    published, in ``adapter.py``), so a HIP/CUDA harness fell back to its own
+    output directory and died with ``FileNotFoundError`` before it ever built —
+    failing the gate on a valid kernel. Triton/Python harnesses only survived
+    because they import via ``PYTHONPATH``.
+
+    This routes the gate through the SAME worktree + env contract the
+    harness-verifier subagent validated against
+    (``_ensure_preprocess_subagent_sandbox``):
+
+    * When ``work_dir`` is not supplied explicitly, default it to that sandbox
+      worktree.
+    * ``setdefault`` the GEAK_* contract vars into ``os.environ`` so callers
+      that inherit the orchestrator env — notably profiler-mcp, which runs
+      ``python harness --profile`` as a child of THIS process — also see them.
+      ``setdefault`` keeps any externally-pinned value authoritative (A/B
+      harness eval, postprocess evaluation, etc.).
+
+    Returns the resolved work dir (or ``None`` when no sandbox is available,
+    e.g. Path A / a non-git repo — in which case behaviour is unchanged).
+    """
+    sandbox_root, tool_env = _ensure_preprocess_subagent_sandbox(agent)
+    resolved = Path(work_dir) if work_dir else sandbox_root
+    if resolved is not None:
+        os.environ.setdefault("GEAK_WORK_DIR", str(resolved))
+    for key in ("GEAK_REPO_ROOT", "GEAK_GPU_DEVICE", "HIP_VISIBLE_DEVICES"):
+        val = tool_env.get(key)
+        if val:
+            os.environ.setdefault(key, str(val))
+    return resolved
+
+
 # ---------------------------------------------------------------------------
 # Path-A dataclasses
 # ---------------------------------------------------------------------------
@@ -1234,7 +1272,11 @@ def _make_tool_collect_baseline(
                 eval_command = saved_eval
 
         resolved_gpu = gpu_id if gpu_id is not None else agent.config.gpu_id
-        resolved_work_dir = Path(work_dir) if work_dir else None
+        # Default the gate to the preprocess sandbox worktree and publish the
+        # GEAK_* contract env so a contract-compliant (HIP/CUDA) harness can
+        # locate its source under GEAK_WORK_DIR instead of failing fast with
+        # FileNotFoundError. See ``_resolve_gate_work_dir``.
+        resolved_work_dir = _resolve_gate_work_dir(agent, work_dir)
 
         if harness_path:
             baseline: BaselineMetrics = collect_baseline_metrics(
@@ -1291,9 +1333,14 @@ def _make_tool_collect_profile(
         # accept-and-log policy for LLM-invented kwargs.
         if _extra_ignored:
             logger.debug("collect_profile ignored extra kwargs: %s", list(_extra_ignored))
+        # Same contract as collect_baseline: route the profiler through the
+        # sandbox worktree and publish GEAK_WORK_DIR into os.environ so the
+        # profiler-mcp child process (``python harness --profile``) can locate
+        # the harness source. See ``_resolve_gate_work_dir``.
+        resolved_work_dir = _resolve_gate_work_dir(agent, work_dir)
         profile: ProfileResult = collect_profile(
             Path(harness_path),
-            work_dir=Path(work_dir) if work_dir else None,
+            work_dir=resolved_work_dir,
             gpu_id=gpu_id if gpu_id is not None else agent.config.gpu_id,
             out_path=Path(out_path) if out_path else None,
         )

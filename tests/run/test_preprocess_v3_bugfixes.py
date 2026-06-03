@@ -1,9 +1,12 @@
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
-import minisweagent.run.preprocess.resolve_kernel_url as resolve_kernel_url_module
 import pytest
+
+import minisweagent.run.preprocess.resolve_kernel_url as resolve_kernel_url_module
 from minisweagent.run.preprocess_v3.adapter import _preprocess_result_to_legacy_context, _resolve_kernel_and_repo
+from minisweagent.run.preprocess_v3.baseline import _build_env
 from minisweagent.run.preprocess_v3.orchestrator import (
     FinishedSuccessfully,
     PreprocessOrchestratorAgent,
@@ -13,6 +16,7 @@ from minisweagent.run.preprocess_v3.tools import (
     _make_tool_commandment_from_user_command,
     _make_tool_dispatch_subagent,
     _make_tool_finish_preprocess,
+    _resolve_gate_work_dir,
 )
 
 
@@ -157,6 +161,88 @@ def test_harness_generator_retry_cap_is_enforced(tmp_path: Path) -> None:
     assert capped["success"] is False
     assert "retry budget exhausted" in capped["error"]
     assert calls["count"] == 3
+
+
+def test_build_env_exports_geak_work_dir(tmp_path: Path, monkeypatch) -> None:
+    """The baseline/profile gate must export GEAK_WORK_DIR + GEAK_GPU_DEVICE.
+
+    Regression: a contract-compliant HIP/CUDA harness resolves its ``.cu``
+    source from ``os.environ['GEAK_WORK_DIR']``; without it the harness fell
+    back to its own directory and the correctness gate died with
+    FileNotFoundError on a perfectly valid kernel.
+    """
+    monkeypatch.delenv("GEAK_WORK_DIR", raising=False)
+    monkeypatch.delenv("GEAK_GPU_DEVICE", raising=False)
+    work = tmp_path / "worktree"
+    work.mkdir()
+
+    env = _build_env(work, gpu_id=3)
+
+    assert env["GEAK_WORK_DIR"] == str(work)
+    assert env["GEAK_GPU_DEVICE"] == "3"
+    assert env["HIP_VISIBLE_DEVICES"] == "3"
+    assert str(work) in env["PYTHONPATH"].split(":")
+
+
+def test_build_env_does_not_override_external_geak_work_dir(tmp_path: Path, monkeypatch) -> None:
+    """``setdefault`` keeps an externally-pinned worktree authoritative."""
+    monkeypatch.setenv("GEAK_WORK_DIR", "/external/pinned")
+    env = _build_env(tmp_path, gpu_id=0)
+    assert env["GEAK_WORK_DIR"] == "/external/pinned"
+
+
+def test_build_env_without_work_dir_does_not_inject(monkeypatch) -> None:
+    monkeypatch.delenv("GEAK_WORK_DIR", raising=False)
+    env = _build_env(None, gpu_id=0)
+    assert "GEAK_WORK_DIR" not in env
+
+
+def test_resolve_gate_work_dir_defaults_to_sandbox_and_publishes_env(tmp_path: Path, monkeypatch) -> None:
+    """With no explicit work_dir, the gate routes through the subagent sandbox
+    worktree and publishes the GEAK_* contract vars into ``os.environ`` so
+    profiler-mcp's child process inherits them."""
+    monkeypatch.delenv("GEAK_WORK_DIR", raising=False)
+    monkeypatch.delenv("GEAK_REPO_ROOT", raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "kernel.py").write_text("# kernel\n")
+    output_dir = tmp_path / "out"
+    agent = PreprocessOrchestratorAgent(
+        model=object(),
+        config=PreprocessOrchestratorConfig(repo=repo),
+    )
+    agent._extra_template_vars = {
+        "repo_root": str(repo),
+        "output_dir": str(output_dir),
+        "gpu_id": 1,
+    }
+
+    resolved = _resolve_gate_work_dir(agent, None)
+
+    sandbox = (output_dir / "_preprocess_subagent_worktree").resolve()
+    assert resolved == sandbox
+    assert os.environ["GEAK_WORK_DIR"] == str(sandbox)
+    assert os.environ["GEAK_REPO_ROOT"] == str(repo.resolve())
+    # Make sure we don't leak the tmp sandbox path into sibling tests.
+    monkeypatch.delenv("GEAK_WORK_DIR", raising=False)
+    monkeypatch.delenv("GEAK_REPO_ROOT", raising=False)
+
+
+def test_resolve_gate_work_dir_respects_explicit_work_dir(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("GEAK_WORK_DIR", raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    agent = PreprocessOrchestratorAgent(
+        model=object(),
+        config=PreprocessOrchestratorConfig(repo=repo),
+    )
+    agent._extra_template_vars = {"repo_root": str(repo), "output_dir": str(tmp_path / "out"), "gpu_id": 0}
+
+    explicit = tmp_path / "explicit_worktree"
+    resolved = _resolve_gate_work_dir(agent, str(explicit))
+
+    assert resolved == explicit
+    monkeypatch.delenv("GEAK_WORK_DIR", raising=False)
 
 
 def test_finish_preprocess_allows_failed_result_to_terminate() -> None:

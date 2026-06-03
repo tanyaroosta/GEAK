@@ -165,6 +165,20 @@ class BashCommand:
         if not token.startswith(("/", "~")):
             return None  # relative -> resolves under cwd (worktree); safe.
         rp = os.path.realpath(Path(token).expanduser())
+        # Scope-aware exemption: a path AT/UNDER the agent's worktree
+        # (``GEAK_WORK_DIR``) or the source repo (``GEAK_REPO_ROOT``) is a
+        # bounded, legitimate scan target even when that root itself lives on a
+        # denied shared mount — e.g. a ``/wekafs``-hosted worktree in local mode,
+        # where ``grep -r <pat> "$GEAK_WORK_DIR"`` resolves under ``/wekafs`` but
+        # is exactly the remediation we recommend. Without this, the deny would
+        # contradict its own guidance.
+        for env_var in ("GEAK_WORK_DIR", "GEAK_REPO_ROOT"):
+            base = os.environ.get(env_var)
+            if not base:
+                continue
+            base_rp = os.path.realpath(Path(base).expanduser())
+            if base_rp and base_rp != "/" and (rp == base_rp or rp.startswith(base_rp + "/")):
+                return None
         for d in deny:
             if d == "/":
                 if rp == "/":

@@ -397,10 +397,19 @@ def find_source_repo_path_leaks(
         if not env_derived:
             for reason, pat in _BYPASS_PATTERNS:
                 m = pat.search(line)
-                if m:
-                    findings.append((lineno, line.strip()[:200], reason))
-                    seen_lines.add(lineno)
-                    break
+                if not m:
+                    continue
+                # System/toolchain absolute includes (e.g. ``-I/opt/rocm/include``,
+                # ``-I/usr/include``) are legitimate, not source-repo bypasses.
+                # Apply the same allow-list backstop (3) uses so a valid HIP
+                # harness isn't rejected. All bypass patterns expose a ``path``
+                # group; an empty group is treated as non-system (still flagged).
+                matched_path = (m.groupdict().get("path") or "").rstrip("/")
+                if matched_path.lower().startswith(_SYSTEM_PATH_PREFIXES):
+                    continue
+                findings.append((lineno, line.strip()[:200], reason))
+                seen_lines.add(lineno)
+                break
             if lineno in seen_lines:
                 continue
 
@@ -467,6 +476,24 @@ def _worktree_bypass_message(path: Path, leaks: list[tuple[int, str, str]]) -> s
 _AITER_IMPORT_RE = re.compile(r"^\s*(?:import\s+aiter\b|from\s+aiter\b)", re.MULTILINE)
 
 
+def _env_set_offset(text: str, var: str) -> int | None:
+    """Return the character offset where env var *var* is first *assigned*.
+
+    Recognizes ``os.environ["VAR"] = ...``, ``os.environ.setdefault("VAR", ...)``
+    and ``os.putenv("VAR", ...)``. Returns ``None`` when no assignment is found
+    (e.g. the var is only mentioned in a comment / string), which the caller
+    treats fail-open (no ordering violation) to avoid false positives on
+    harnesses that route via an unusual mechanism.
+    """
+    pat = re.compile(
+        rf"""os\.environ\s*\[\s*['"]{re.escape(var)}['"]\s*\]\s*="""
+        rf"""|os\.environ\.setdefault\(\s*['"]{re.escape(var)}['"]"""
+        rf"""|os\.putenv\(\s*['"]{re.escape(var)}['"]"""
+    )
+    m = pat.search(text)
+    return m.start() if m else None
+
+
 def find_aiter_routing_violation(text: str) -> str | None:
     """Detect aiter harnesses that fail to route the JIT to ``$GEAK_WORK_DIR``.
 
@@ -496,7 +523,10 @@ def find_aiter_routing_violation(text: str) -> str | None:
     if not _AITER_IMPORT_RE.search(text):
         return None
     # Only relevant when the harness actually drives aiter's source compile.
-    compiles_csrc = ("csrc" in text) or (".cu" in text) or ("compile_ops" in text)
+    # Match ``.cu`` as a FILE EXTENSION (``\.cu\b``), not a bare substring — a
+    # plain ``".cu" in text`` also matches ``torch.cuda``, which would wrongly
+    # flag a pure aiter-Triton harness (no csrc build) and reject a valid run.
+    compiles_csrc = ("csrc" in text) or bool(re.search(r"\.cu\b", text)) or ("compile_ops" in text)
     if not compiles_csrc:
         return None
     if "AITER_META_DIR" not in text:
@@ -518,6 +548,27 @@ def find_aiter_routing_violation(text: str) -> str | None:
             "which (a) pollutes the SOURCE repo and (b) makes parallel run_pool slots "
             "collide on a shared build dir / .so / ninja lock. Set a per-worktree "
             "os.environ['AITER_JIT_DIR'] = os.path.join(WORK_DIR, ...) BEFORE `import aiter`."
+        )
+
+    # Ordering: presence alone is not enough. aiter binds its package/csrc roots
+    # at `import aiter` time, so the env routing MUST be assigned BEFORE the first
+    # aiter import; a var set *after* the import passes the presence checks above
+    # but still evaluates the baseline. We only flag when we can positively locate
+    # an assignment that sits after the import (fail-open otherwise).
+    import_off = _AITER_IMPORT_RE.search(text).start()
+    late_vars = [
+        var
+        for var in ("AITER_META_DIR", "AITER_JIT_DIR")
+        if (off := _env_set_offset(text, var)) is not None and off > import_off
+    ]
+    if late_vars:
+        return (
+            f"aiter harness sets {' and '.join(late_vars)} AFTER `import aiter`. aiter is "
+            "editable (sys.meta_path finder) and binds its source root "
+            "(AITER_CSRC_DIR=$AITER_META_DIR/csrc) and JIT output dir at import time, so an "
+            "env-set placed after the import is ignored and the BASELINE kernel is compiled/"
+            "evaluated (~1.00x, blind to the patch). Move the os.environ['AITER_META_DIR'] / "
+            "os.environ['AITER_JIT_DIR'] assignments ABOVE the first `import aiter`."
         )
     return None
 

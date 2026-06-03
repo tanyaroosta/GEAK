@@ -53,3 +53,6 @@ jobs:
 
       - name: Run preprocess unit tests
         run: PYTHONPATH=src:mcp_tools/automated-test-discovery/src pytest tests/run/test_preprocess_unit.py -v --noconftest
+
+      - name: Run worktree-bypass gate tests
+        run: PYTHONPATH=src:mcp_tools/automated-test-discovery/src pytest tests/run/test_worktree_bypass_gate.py -v --noconftest

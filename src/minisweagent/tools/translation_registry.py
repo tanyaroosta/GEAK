@@ -89,6 +89,8 @@ _CATEGORY_PATTERNS: dict[str, list[str]] = {
         r"scaled_dot_product_attention",
         r"MultiheadAttention",
         r"multi_head_attention",
+        r"TransformerEncoderLayer",
+        r"TransformerEncoder\b",
         r"flash_attn",
         r"\w\s+@\s+\w.*transpose",
         r"torch\.bmm\b",
@@ -102,6 +104,8 @@ _CATEGORY_PATTERNS: dict[str, list[str]] = {
         r"F\.layer_norm",
         r"nn\.LayerNorm",
         r"F\.normalize",
+        r"F\.dropout",
+        r"nn\.Dropout",
     ],
     "conv_pool_bn": [
         r"nn\.Conv2d",
@@ -119,8 +123,8 @@ _CATEGORY_PATTERNS: dict[str, list[str]] = {
 
 
 _FILENAME_CATEGORY_PATTERNS: dict[str, list[str]] = {
-    "attention": [r"(?i)attention"],
-    "gemm": [r"(?i)gemm|matmul"],
+    "attention": [r"(?i)attention|transformer|vision_?attn|mamba|swin"],
+    "gemm": [r"(?i)gemm|matmul|bmm"],
     "conv_pool_bn": [r"(?i)conv[123]d|pool|batchnorm"],
 }
 
@@ -212,7 +216,7 @@ def _strip_frontmatter(content: str) -> str:
     return content
 
 
-_KB_MODE = os.getenv("GEAK_KB_MODE", os.getenv("GEAK_CONDENSED_KB", "full"))
+_KB_MODE = os.getenv("GEAK_KB_MODE", os.getenv("GEAK_CONDENSED_KB", "condensed"))
 if _KB_MODE == "1":
     _KB_MODE = "condensed"
 elif _KB_MODE == "0":
@@ -278,10 +282,10 @@ def _build_condensed_kb(categories: list[str]) -> str:
         "",
         "## Banned Ops (MUST NOT appear anywhere in forward() or methods called from forward())",
         "These ops must be implemented inside a `@flyc.kernel` using the FlyDSL arithmetic ops above. If the PyTorch version appears in a helper method outside a kernel, move the computation into a `@flyc.kernel`.",
-        "`torch.mm`, `torch.matmul`, `F.linear`, `nn.Linear()()`, `F.conv2d`, `F.batch_norm`, `F.max_pool2d`, `F.softmax`, `F.relu`, `F.scaled_dot_product_attention`, `torch.sqrt`, `torch.rsqrt`, `torch.pow`, `torch.tanh`, `torch.var_mean`, `torch.ops.aten.*` compute ops",
+        "`torch.mm`, `torch.matmul`, `F.linear`, `nn.Linear()()`, `F.conv2d`, `F.batch_norm`, `F.max_pool2d`, `F.softmax`, `F.relu`, `F.scaled_dot_product_attention`, `F.dropout`, `torch.sqrt`, `.sqrt()`, `torch.rsqrt`, `.rsqrt()`, `torch.pow`, `torch.tanh`, `torch.var_mean`, `torch.ops.aten.*` compute ops",
         "",
         "## Allowed Ops (structural only)",
-        "`torch.empty`, `.view()`, `.reshape()`, `.transpose()`, `.permute()`, `.contiguous()`, `.to()`, `.half()`, `F.unfold`, `F.pad`, indexing, `torch.no_grad()`",
+        "`torch.empty`, `.view()`, `.reshape()`, `.transpose()`, `.permute()`, `.contiguous()`, `.to()`, `.half()`, `F.unfold`, `F.pad`, indexing, `torch.no_grad()`, `torch.cat`, `torch.zeros`",
         "",
         '## Exception: `torch.bmm`',
         "Acceptable ONLY for activation x activation batched matmuls when flash attention cannot be used (head_dim>256 or constraints unmet). NOT for weight matmuls. Dispatches single rocBLAS strided batched GEMM.",
@@ -292,6 +296,8 @@ def _build_condensed_kb(categories: list[str]) -> str:
         "- NEVER preshuffle weights in forward() (do it once in build_model)",
         "- NEVER call nn.Linear in forward() (extract weights, use preshuffle GEMM)",
         "- NEVER inline activation formulas with `torch.tanh`/`torch.pow` (e.g. GELU approx) — implement as @flyc.kernel using `math.tanh`/`arith.mulf` from the arithmetic ops table above",
+        "- NEVER use `F.scaled_dot_product_attention` — use `build_flash_attn_func_module` instead",
+        "- NEVER use `torch.sqrt` / `.sqrt()` / `math.sqrt` on tensors for scaling — compute inside `@flyc.kernel` or fold into constants",
     ]
 
     if "gemm" in categories:
@@ -309,11 +315,17 @@ def _build_condensed_kb(categories: list[str]) -> str:
             "",
             "## Attention Decision Tree",
             "Flash attention requires ALL: head_dim>=64, head_dim%32==0, head_dim<=256 (LDS limit), seq_len%128==0",
-            "- Constraints met → `build_flash_attn_func_module(num_heads=H, head_dim=D, causal=True, dtype_str='f16')`",
+            "- Constraints met → MUST use `build_flash_attn_func_module(num_heads=H, head_dim=D, causal=True, dtype_str='f16')`",
             "- head_dim not %32 → pad Q/K/V to next multiple of 32, flash attn, slice back",
             "- seq_len not %128 → pad along seq dim to next multiple of 128, flash attn, slice back",
             "- head_dim>256 or constraints unmet → `torch.bmm` for Q@K^T and attn@V + FlyDSL softmax",
             "- num_heads is baked in at build time, NOT passed at launch. Q/K/V layout: (B, S, H, D).",
+            "",
+            "## Attention Sources (extract Q/K/V from these)",
+            "- `nn.MultiheadAttention`: extract `in_proj_weight`/`in_proj_bias` in build_model, split into Q/K/V projections, use preshuffle GEMM + flash attn",
+            "- `nn.TransformerEncoderLayer`: contains MultiheadAttention + FFN. Extract all weights in build_model.",
+            "- Manual Q/K/V via `nn.Linear`: extract each weight, preshuffle, project with GEMM, reshape to (B, S, H, D)",
+            "- NEVER use `torch.bmm` for Q@K^T when flash attention constraints are met — flash is 5-10x faster",
         ])
 
     if "reductions" in categories:
@@ -624,11 +636,17 @@ def _build_medium_kb(categories: list[str]) -> str:
             "",
             "## Attention Decision Tree",
             "Flash attention requires ALL: head_dim>=64, head_dim%32==0, head_dim<=256 (LDS limit), seq_len%128==0",
-            "- Constraints met -> `build_flash_attn_func_module(num_heads=H, head_dim=D, causal=True, dtype_str='f16')`",
+            "- Constraints met -> MUST use `build_flash_attn_func_module(num_heads=H, head_dim=D, causal=True, dtype_str='f16')`",
             "- head_dim not %32 -> pad Q/K/V to next multiple of 32, flash attn, slice back",
             "- seq_len not %128 -> pad along seq dim to next multiple of 128, flash attn, slice back",
             "- head_dim>256 or constraints unmet -> `torch.bmm` for Q@K^T and attn@V + FlyDSL softmax",
             "- num_heads is baked in at build time, NOT passed at launch. Q/K/V layout: (B, S, H, D).",
+            "",
+            "## Attention Sources (extract Q/K/V from these)",
+            "- `nn.MultiheadAttention`: extract `in_proj_weight`/`in_proj_bias` in build_model, split into Q/K/V projections, use preshuffle GEMM + flash attn",
+            "- `nn.TransformerEncoderLayer`: contains MultiheadAttention + FFN. Extract all weights in build_model.",
+            "- Manual Q/K/V via `nn.Linear`: extract each weight, preshuffle, project with GEMM, reshape to (B, S, H, D)",
+            "- NEVER use `torch.bmm` for Q@K^T when flash attention constraints are met — flash is 5-10x faster",
         ])
 
     if "reductions" in categories:
@@ -658,7 +676,7 @@ def load_translation_kb(
 ) -> str:
     """Load KB content for translation agent prompt injection.
 
-    Controlled by ``GEAK_KB_MODE`` env var (default: ``full``):
+    Controlled by ``GEAK_KB_MODE`` env var (default: ``condensed``):
     - ``condensed``: compact cheat sheet (~5K)
     - ``medium``: kernel authoring guide with activation recipes (~10K)
     - ``full``: full docs from skill directory (35-80K)

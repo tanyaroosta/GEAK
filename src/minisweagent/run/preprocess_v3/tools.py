@@ -50,6 +50,7 @@ import inspect
 import json
 import logging
 import os
+import shlex
 import shutil
 import time
 from collections.abc import Callable
@@ -78,13 +79,6 @@ from minisweagent.run.preprocess_v3.orchestrator import (
 )
 from minisweagent.run.preprocess_v3.registry import SubagentRegistry, SubagentSpec
 from minisweagent.run.preprocess_v3.translate import TranslationResult, translate_to_flydsl
-from minisweagent.run.section_builders import (
-    build_benchmark_body,
-    build_correctness_body,
-    build_full_benchmark_body,
-    build_profile_body,
-    strip_mode_flags,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +106,59 @@ _MODE_TO_FLAG: dict[str, str] = {
     "benchmark": "--benchmark",
     "full_benchmark": "--full-benchmark",
 }
+
+
+def _substitute_mode_flag(cmd: str, target_mode: str) -> str:
+    """Ensure *cmd* contains *target_mode*'s harness flag.
+
+    Three cases:
+    1. *cmd* already has the right flag → return unchanged.
+    2. *cmd* has a different known flag → replace it.
+    3. *cmd* has no known flag at all → return unchanged (safe fallback).
+    """
+    dst_flag = _MODE_TO_FLAG.get(target_mode)
+    if not dst_flag:
+        return cmd
+    if dst_flag in cmd:
+        return cmd
+    for other_mode, other_flag in _MODE_TO_FLAG.items():
+        if other_mode != target_mode and other_flag in cmd:
+            return cmd.replace(other_flag, dst_flag)
+    # Case 3: no known flag at all -> returned unchanged. This silent no-op is a
+    # latent trap for a flag-less command (every mode collapses to one body); the
+    # only caller that matters for #258, ``_make_tool_commandment_from_user_command``,
+    # neutralizes it with the deterministic ``is_flagless`` backstop before this
+    # matters. Do not rely on this helper to signal a missing flag.
+    return cmd
+
+
+_DEFAULT_PROFILE_REPLAYS = 5
+
+#: Bounded-retry ceilings used by ``_finish_blockers`` so an unclearable
+#: deterministic-tool / verifier failure cannot spin the orchestrator loop up
+#: to its global ``step_limit``. Once these caps are hit the corresponding
+#: blocker is demoted (no longer blocks ``finish_preprocess``) and the
+#: partial/failed artifact is surfaced on the PreprocessResult instead.
+_MAX_DETERMINISTIC_PROBE_ATTEMPTS = 2
+#: Mirrors the prompt's "Maximum 3 generator attempts" budget for harness repair.
+_MAX_VERIFIER_ATTEMPTS = 3
+
+
+def _build_profile_section(profile_cmd: str) -> str:
+    """Wrap a ``--profile`` harness invocation with warmup + ``kernel-profile``.
+
+    Matches the PROFILE section that Path B's ``render_commandment`` produces:
+    one warmup pass (suppressed stdout), then ``kernel-profile`` wrapping the
+    same command to capture hardware counters and write ``profile.json``.
+    """
+    warmup = f"{profile_cmd} > /dev/null 2>&1 || true"
+    kernel_profile = (
+        f'kernel-profile "{profile_cmd}"'
+        f" --gpu-devices ${{GEAK_GPU_DEVICE}}"
+        f" --replays {_DEFAULT_PROFILE_REPLAYS}"
+        f" --json -o ${{GEAK_WORK_DIR}}/profile.json"
+    )
+    return f"{warmup}\n{kernel_profile}"
 
 
 def _extract_harness_from_command(cmd: str) -> str | None:
@@ -1298,6 +1345,39 @@ def _make_tool_render_commandment(
                 )
             out_path = str(Path(output_dir) / "COMMANDMENT.md")
 
+        # Hard worktree-bypass gate (deterministic, final). A harness that
+        # hardcodes the source-repo path imports/builds the UNPATCHED baseline,
+        # so correctness always PASSes and every speedup reads ~1.00x with no
+        # error. Refuse to finalize such a harness into COMMANDMENT.md — return
+        # a directive that routes the orchestrator back to harness-generator.
+        # ``repo_root`` here is the canonical source repo, so the detector is
+        # precise regardless of the GEAK_WORK_DIR/GEAK_REPO_ROOT env state.
+        if not os.environ.get("GEAK_ALLOW_HARDCODED_PATHS"):
+            try:
+                from minisweagent.kernel_languages.contract import (
+                    ContractViolation,
+                    validate_harness,
+                )
+
+                validate_harness(Path(harness_path), repo_root=repo_root)
+            except ContractViolation as exc:
+                logger.error("render_commandment REJECTED harness (worktree bypass): %s", exc)
+                agent._collected.pop("harness_path", None)
+                return {
+                    "ok": False,
+                    "error": "worktree_bypass",
+                    "detail": str(exc),
+                    "next_action": (
+                        "Do NOT retry render_commandment. Re-dispatch the "
+                        "harness-generator subagent to regenerate the harness so it "
+                        "resolves EVERY path from os.environ['GEAK_WORK_DIR'] (no "
+                        "hardcoded source-repo path, not even as a sys.path fallback "
+                        "candidate). Then re-run the verifier before render_commandment."
+                    ),
+                }
+            except Exception as exc:  # noqa: BLE001 — never let the gate crash finalize
+                logger.debug("render_commandment bypass-gate skipped (validator error): %s", exc)
+
         ctx = CommandmentContext(
             kernel_path=Path(kernel_path),
             harness_path=Path(harness_path),
@@ -1395,7 +1475,6 @@ def _make_tool_commandment_from_user_command(
         # standard GEAK harness flag, synthesize a 4-mode wrapper harness using
         # the legacy eval_contract_adapter so collect_baseline / collect_profile
         # have a real harness_path to point at.
-        synthesized: str | None = None
         if not original_harness_path:
             synthesized = _try_synthesize_shell_contract_harness(
                 cmd,
@@ -1413,6 +1492,32 @@ def _make_tool_commandment_from_user_command(
             original_harness_path = None
         if original_harness_path:
             agent._collected["harness_path"] = original_harness_path
+
+        # Deterministic backstop for the flag-less Path-A case (issue #258).
+        # A command that (a) exposes none of GEAK's four harness flags, (b) is
+        # not a compound ``&&`` shell contract, and (c) yielded no usable
+        # harness_path carries no per-mode contract: every COMMANDMENT section
+        # would receive the SAME command (``_substitute_mode_flag`` no-ops on a
+        # flag-less command, see its case 3), and the correctness preflight would
+        # then run the harness's full default sweep until it times out. Refuse to
+        # render that all-modes-identical artifact and signal the orchestrator to
+        # switch to harness synthesis (Case A2). This guard is independent of the
+        # ``modes_covered`` the LLM passed, so it cannot be defeated by the LLM
+        # listing all four modes as covered.
+        is_flagless = _extract_harness_from_command(cmd) is None and "&&" not in cmd and original_harness_path is None
+        if is_flagless:
+            return {
+                "ok": False,
+                "error": "PATH_A_FLAG_MISSING",
+                "warnings": [
+                    "PATH_A_FLAG_MISSING: flag-less command exposes none of "
+                    "--correctness/--benchmark/--full-benchmark/--profile and has no "
+                    "harness; dispatch harness-generator (Case A2) instead of copying "
+                    "the command into all four modes. Do NOT retry "
+                    "commandment_from_user_command with the same command."
+                ],
+            }
+
         # Preserve the sanitized command (with real paths) for
         # collect_baseline before we replace repo_root with ${GEAK_WORK_DIR}.
         eval_command_for_baseline = cmd
@@ -1440,47 +1545,25 @@ def _make_tool_commandment_from_user_command(
         warnings: list[str] = []
         modes_emitted: list[str] = []
 
-        # When we synthesized a shell-contract wrapper above, route the
-        # section bodies through IT — the wrapper accepts the 4-mode flags
-        # (--correctness, --benchmark, --full-benchmark, --profile) and
-        # internally dispatches the user's subcommand-style runner. Without
-        # this branch, `build_correctness_body` would bolt --correctness
-        # onto the user's opaque compound command (e.g. ending in
-        # `task_runner.py performance --correctness`), which the bare
-        # subcommand-style runner rejects with "unrecognized arguments".
-        if synthesized:
-            harness_from_cmd: str | None = synthesized
-            use_run_sh = True
-        else:
-            harness_from_cmd = _extract_harness_from_command(cmd)
-            use_run_sh = harness_from_cmd is not None
-
-        if use_run_sh:
-            # `_extract_harness_from_command` only matches `python|python3 <path>`
-            # invocations and returns just the path. The run.sh template execs
-            # its args via `bash -lc "$*"`, which would try to exec the .py
-            # directly (Permission denied, rc=126) without an interpreter prefix.
-            base_cmd = f"${{GEAK_WORK_DIR}}/run.sh python3 {harness_from_cmd}"
-        elif cmd.startswith("cd ${GEAK_WORK_DIR}"):
-            base_cmd = strip_mode_flags(cmd)
-        else:
-            base_cmd = strip_mode_flags(f"cd ${{GEAK_WORK_DIR}} && {cmd}")
-
-        section_builders: dict[str, Callable[[str], str]] = {
-            "correctness": build_correctness_body,
-            "profile": build_profile_body,
-            "benchmark": build_benchmark_body,
-            "full_benchmark": build_full_benchmark_body,
-        }
+        # Invoke through run.sh so every Path-A section uses the same
+        # PYTHONPATH/HIP_VISIBLE_DEVICES/worktree contract as legacy
+        # COMMANDMENT generation while still supporting compound shell
+        # commands such as "compile && correctness && performance".
+        wrapped_cmd = f"${{GEAK_WORK_DIR}}/run.sh {shlex.quote(cmd)}"
         for mode in PATH_A_MODES:
-            body = section_builders[mode](base_cmd)
             if mode in modes_covered_tup:
-                sections[mode] = body
+                mode_cmd = _substitute_mode_flag(wrapped_cmd, mode)
+                if mode == "profile":
+                    mode_cmd = _build_profile_section(mode_cmd)
+                sections[mode] = mode_cmd
                 modes_emitted.append(mode)
             elif mode in inferred_modes_tup:
                 src = source_mode or "<unspecified>"
+                inferred_cmd = _substitute_mode_flag(wrapped_cmd, mode)
+                if mode == "profile":
+                    inferred_cmd = _build_profile_section(inferred_cmd)
                 marker_line = f"# PATH_A_PARTIAL_COVERAGE: {mode} inferred from {src}"
-                sections[mode] = f"{marker_line}\n{body}"
+                sections[mode] = f"{marker_line}\n{inferred_cmd}"
                 warnings.append(f"PATH_A_PARTIAL_COVERAGE: {mode} inferred from {src}")
                 modes_emitted.append(mode)
             else:
@@ -1620,9 +1703,12 @@ def _make_tool_finish_preprocess(
                 "error": "finish_preprocess blocked: unresolved preprocess invariants",
                 "blockers": blockers,
                 "next_action": (
-                    "Do not call finish_preprocess again yet. Fix the listed blockers by "
-                    "rerunning the failed deterministic tool or redispatching the relevant "
-                    "subagent, then call finish_preprocess only after all blockers are gone."
+                    "Fix the listed blockers by rerunning the failed deterministic tool or "
+                    "redispatching the relevant subagent, then call finish_preprocess once the "
+                    "blockers are gone. IMPORTANT: do NOT retry the same failing tool more than "
+                    "twice (verifier: 3x). If a blocker persists after that budget, it is "
+                    "unrecoverable here — call finish_preprocess(errors=['<short reason>']) to "
+                    "terminate with a partial result instead of looping until the step limit."
                 ),
             }
         agent._finish_payload = payload
@@ -1681,23 +1767,56 @@ def _finish_blockers(
     if not agent._collected.get("harness_path"):
         blockers.append("Path B missing harness_path")
 
+    def _tool_attempts(tool_name: str) -> int:
+        return sum(1 for tc in agent._tool_calls if tc.get("name") == tool_name)
+
+    # ── Bounded retries ──────────────────────────────────────────────
+    # verifier / baseline / profile success used to be HARD gates with no
+    # attempt ceiling: an environment- or format-level failure that can never
+    # succeed (e.g. a profiler that can't parse an unusual standalone harness)
+    # would block ``finish_preprocess`` forever, so the LLM kept re-running the
+    # failing tool until it exhausted the global step_limit. We now cap the
+    # number of attempts. Once the cap is hit, the unclearable blocker is
+    # DEMOTED (we stop blocking) so the sentinel can terminate cleanly; the
+    # failed/partial artifact still rides along in the PreprocessResult and the
+    # downstream salvage / success logic decides usability. ``profile`` is
+    # never required by the optimizer, so it is demoted most aggressively.
     verifier_runs = [r for r in agent._subagent_runs if r.get("name") == "harness-verifier"]
+    verifier_ok = any(r.get("success") is True for r in verifier_runs)
     if not verifier_runs:
         blockers.append("Path B never dispatched harness-verifier")
-    elif not any(r.get("success") is True for r in verifier_runs):
-        blockers.append("Path B has no successful harness-verifier run")
+    elif not verifier_ok and len(verifier_runs) < _MAX_VERIFIER_ATTEMPTS:
+        blockers.append(
+            f"Path B has no successful harness-verifier run ({len(verifier_runs)}/{_MAX_VERIFIER_ATTEMPTS} attempts)"
+        )
 
     baseline = agent._collected.get("baseline")
-    if baseline is None:
-        blockers.append("Path B missing baseline metrics")
-    elif getattr(baseline, "success", True) is False:
-        blockers.append("Path B baseline collection failed")
+    baseline_attempts = _tool_attempts("collect_baseline")
+    if baseline is None and baseline_attempts < _MAX_DETERMINISTIC_PROBE_ATTEMPTS:
+        blockers.append("Path B missing baseline metrics (call collect_baseline)")
+    elif (
+        baseline is not None
+        and getattr(baseline, "success", True) is False
+        and baseline_attempts < _MAX_DETERMINISTIC_PROBE_ATTEMPTS
+    ):
+        blockers.append(
+            f"Path B baseline collection failed ({baseline_attempts}/{_MAX_DETERMINISTIC_PROBE_ATTEMPTS} attempts)"
+        )
 
     profile = agent._collected.get("profile")
-    if profile is None:
-        blockers.append("Path B missing profile result")
-    elif getattr(profile, "success", True) is False:
-        blockers.append("Path B profile collection failed")
+    profile_attempts = _tool_attempts("collect_profile")
+    if profile is None and profile_attempts == 0:
+        # Profiling must be attempted at least once, but a repeated failure is
+        # non-fatal (profile is advisory for the optimizer, not required).
+        blockers.append("Path B missing profile result (call collect_profile)")
+    elif (
+        profile is not None
+        and getattr(profile, "success", True) is False
+        and profile_attempts < _MAX_DETERMINISTIC_PROBE_ATTEMPTS
+    ):
+        blockers.append(
+            f"Path B profile collection failed ({profile_attempts}/{_MAX_DETERMINISTIC_PROBE_ATTEMPTS} attempts)"
+        )
 
     if not agent._collected.get("commandment_path"):
         blockers.append("Path B missing COMMANDMENT.md")

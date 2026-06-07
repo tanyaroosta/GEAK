@@ -59,6 +59,11 @@ langchain = [
     "langchain-huggingface>=0.1.0",
     "langchain-text-splitters>=0.3.0",
     "sentence-transformers>=2.2.0",
+    # sentence-transformers >=3 imports transformers' Trainer stack, which pulls
+    # peft -> accelerate at import time. accelerate is not always a hard dep of
+    # the installed transformers, so pin it explicitly or build_index.py fails
+    # with a misleading "install sentence-transformers" ImportError.
+    "accelerate>=0.26.0",
     "faiss-cpu>=1.7.4",
     "rank_bm25>=0.2.2",
     "numpy>=1.24.0",

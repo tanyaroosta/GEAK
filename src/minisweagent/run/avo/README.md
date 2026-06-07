@@ -105,16 +105,19 @@ optional and has a sensible default — a minimal run is just
 | `--mode` | No | `full` | Budget mode: `quick` (1 h) or `full` (7 d). |
 | `--total-budget-s` | No | — | Override the mode's wall-clock cap, in seconds. |
 | `--kernel-language` | No | `python` | `triton` \| `hip` \| `flydsl` \| `python` — selects which skills to inject. Internal to AVO (not forwarded to preprocess, which auto-detects the kernel type). |
+| `--kernel-url` | No | — | Pinpoint the kernel to optimize within the repo (disambiguates multi-kernel repos / auto-discovery). Accepts a URL (`scheme://…`) or a path. A **path-style** value names a file in the *original* `--repo`, but preprocess runs on the isolated clone, so AVO remaps it into `avo_repo` (`_remap_kernel_url`); URLs and absolute paths outside the repo pass through unchanged. Forwarded to preprocess. |
 | `--gpu-ids` | No | `0` | Comma-separated GPU device indices. Applied end-to-end: preprocess, each variation step's `save_and_test` (via `GEAK_GPU_DEVICE` / `HIP_VISIBLE_DEVICES`), per-step verification, and ESCALATE workers. |
 | `--test_command`, `--test-command` | No | — | Manually specify the unit-test / eval command. Forwarded to preprocess **and** embedded into the preprocess task as an explicit run command, steering the v3 orchestrator to **Case A**: it builds the COMMANDMENT directly from the command and **skips test discovery + harness generation** (the slow part). Variation steps pick it up from `COMMANDMENT.md`. The skip is an LLM-judged steer (not guaranteed); only takes effect on a fresh run (preprocess is skipped on resume). |
 | `--rag` / `--no-rag` | No | from config (`true`) | Enable/disable RAG tools (`query`/`optimize`). **Overrides** `avo.use_rag`. |
 | `--profiling` / `--no-profiling` | No | from config (`true`) | Enable/disable profiling (`profile_kernel` tool + per-step verification `PROFILE`). **Overrides** `avo.use_profiling`. |
 | `-c`, `--config` | No | — | Extra YAML merged last over `geak.yaml` + `geak_avo.yaml`. Also forwarded to the preprocess subprocess — note `geak`'s `-c` *replaces* `geak.yaml` as the user layer (it does not merge), so pass a complete config, not a snippet. |
 
-> **Forwarded to preprocess.** `--model`, `--gpu-ids`, `--mode`, `--config`, and
-> `--test-command` are passed through to the `geak --preprocess-only` subprocess
-> so preprocess and the evolution loop stay consistent (e.g. `--gpu-ids 2` runs
-> baseline/profile on GPU 2, not GPU 0).
+> **Forwarded to preprocess.** `--model`, `--gpu-ids`, `--mode`, `--config`,
+> `--test-command`, and `--kernel-url` are passed through to the
+> `geak --preprocess-only` subprocess so preprocess and the evolution loop stay
+> consistent (e.g. `--gpu-ids 2` runs baseline/profile on GPU 2, not GPU 0). A
+> path-style `--kernel-url` is remapped from the original `--repo` into the
+> isolated clone before forwarding, since preprocess runs on the clone.
 
 ### `--test-command` format
 
@@ -223,9 +226,17 @@ AVO mirrors GEAK's worktree model so a long run stays clean and trustworthy:
   discarding the worktree loses nothing; verification + commit run against the
   clean `avo_repo`.
 - **Patch hygiene.** Captured patches drop non-source noise — binary artifacts
-  (`Binary files … differ` stubs, e.g. extensionless executables) and compiler
-  intermediates (`*.s`, `*.ll`, `*.ptx`, `*.cubin`, `*.bc`) — so the verified
+  (`Binary files … differ` stubs, e.g. extensionless executables), compiler
+  intermediates (`*.s`, `*.ll`, `*.ptx`, `*.cubin`, `*.bc`), and JIT runtime
+  caches (`.triton_cache/`, `.triton/`, `triton_cache/`, `torch_compile_cache/`,
+  `.inductor_cache/`, `flydsl_cache/`, `.aiter_jit/`) — so the verified
   `best→candidate` patch applies cleanly and the lineage stays source-only.
+  JIT cache dirs are handled in three places (one shared list in
+  `generated_artifacts.py`): the bootstrap `.gitignore` keeps them untracked,
+  `diff -ruN --exclude` / `strip_jit_cache_sections` strip any that still leak,
+  and the final report filters them out. Without this, a recompiled kernel
+  re-emits e.g. `_kernel.llir` and `git apply` aborts with
+  "already exists in working directory".
 - **Anti "test hacking".** In an evolutionary loop an agent may try to pass
   correctness by editing the test/harness/reference instead of optimizing the
   kernel. AVO sets `GEAK_PROTECT_TEST_FILES=1`, which strips edits to test/

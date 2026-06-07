@@ -253,8 +253,11 @@ _JIT_CACHE_PATH_SEGMENTS: frozenset[str] = frozenset(
         "flydsl_cache",
         ".triton",
         "triton_cache",
+        ".triton_cache",
         "torch_compile_cache",
         ".aiter_jit",
+        ".inductor_cache",
+        "inductor_cache",
     }
 )
 

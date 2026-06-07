@@ -101,6 +101,25 @@ def _build_budget(config: dict, mode: str, total_budget_s: float | None) -> RunB
 # ---------------------------------------------------------------------------
 
 
+def _remap_kernel_url(kernel_url: str | None, repo: Path, work_repo: Path) -> str | None:
+    """Remap a path-style ``--kernel-url`` from the original repo into ``work_repo``.
+
+    Preprocess runs on the isolated clone, so a kernel path that names the user's
+    original repo must be redirected to the corresponding file in ``work_repo``.
+    URLs (``scheme://``) and absolute paths outside the repo are returned as-is.
+    """
+    if not kernel_url or "://" in kernel_url:
+        return kernel_url
+    kp = Path(kernel_url)
+    try:
+        rel = kp.resolve().relative_to(Path(repo).resolve())  # absolute/relative under the original repo
+        return str(work_repo / rel)
+    except (ValueError, OSError):
+        if not kp.is_absolute():
+            return str(work_repo / kernel_url)  # repo-relative path → under the clone
+        return kernel_url  # absolute path outside the repo (or a real external target) → leave it
+
+
 def _run_preprocess(
     repo: Path,
     task: str,
@@ -110,6 +129,7 @@ def _run_preprocess(
     mode: str | None = None,
     config_path: str | None = None,
     test_command: str | None = None,
+    kernel_url: str | None = None,
 ) -> None:
     """Produce COMMANDMENT.md / baseline / profile via ``geak --preprocess-only``.
 
@@ -143,6 +163,11 @@ def _run_preprocess(
         )
 
     cmd = ["geak", "--repo", str(repo), "--task", pp_task, "-o", str(output_dir), "--preprocess-only", "--yolo"]
+    if kernel_url:
+        # Pinpoint the kernel to optimize within the repo (disambiguates
+        # multi-kernel repos / auto-discovery). geak resolves it relative to the
+        # work repo just like --repo.
+        cmd += ["--kernel-url", kernel_url]
     if model_name:
         cmd += ["--model", model_name]
     if test_command:
@@ -393,6 +418,7 @@ def run_avo(
     test_command: str | None = None,
     use_rag: bool | None = None,
     use_profiling: bool | None = None,
+    kernel_url: str | None = None,
 ) -> dict:
     """Run one single-lineage AVO evolution; return the final report dict."""
     avo_cfg = dict(config.get("avo") or {})
@@ -464,6 +490,11 @@ def run_avo(
     # its .git refs/tags — is only read as the clone snapshot source.
     work_repo = _prepare_work_repo(repo, output_dir)
 
+    # A path-style --kernel-url points at the user's ORIGINAL repo, but preprocess
+    # runs on the clone — remap it into work_repo so it resolves correctly. URLs
+    # and absolute paths outside the repo are passed through unchanged.
+    pp_kernel_url = _remap_kernel_url(kernel_url, repo, work_repo)
+
     # ── preprocess (reused) ───────────────────────────────────────────
     with _timed(
         "preprocess",
@@ -471,7 +502,7 @@ def run_avo(
         "several minutes — longer for HIP (kernel compilation). Subsequent runs reuse COMMANDMENT.md.",
         slow_after_s=600,
     ):
-        _run_preprocess(work_repo, task, output_dir, model_name, gpu_ids, mode, config_path, test_command)
+        _run_preprocess(work_repo, task, output_dir, model_name, gpu_ids, mode, config_path, test_command, pp_kernel_url)
     pp_elapsed = time.monotonic() - budget.started_at
     budget.commit_preprocess(pp_elapsed)
     budget.schedule_optimization_watchdog()
@@ -1166,6 +1197,13 @@ def _write_trajectory(output_dir: Path, lineage: LineageStore) -> None:
 def main(
     repo: Path = typer.Option(..., "--repo", help="Target kernel repository root."),
     task: str = typer.Option(..., "-t", "--task", help="Optimization task description."),
+    kernel_url: str | None = typer.Option(
+        None,
+        "--kernel-url",
+        "--kernel-path",
+        help="Target kernel source within the repo (path or URL). Forwarded to preprocess to "
+        "pinpoint which kernel to optimize (disambiguates multi-kernel repos / auto-discovery).",
+    ),
     output: Path | None = typer.Option(None, "-o", "--output", help="Run output directory."),
     model: str | None = typer.Option(None, "-m", "--model", help="Model name override."),
     mode: str = typer.Option("full", "--mode", help="Budget mode: quick | full."),
@@ -1221,6 +1259,7 @@ def main(
             test_command=test_command,
             use_rag=use_rag,
             use_profiling=use_profiling,
+            kernel_url=kernel_url,
         )
     except KeyboardInterrupt:
         console.print("[red]Interrupted.[/red]")

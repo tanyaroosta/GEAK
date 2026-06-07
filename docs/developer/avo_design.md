@@ -52,9 +52,14 @@ new modules, the **Supervisor** that keeps a long run from stalling, the
 > nothing (`_make_step_worktree` / `_remove_step_worktree`).
 >
 > **Patch hygiene + anti "test hacking".** `save_and_test` drops non-source noise
-> from captured patches — binary `Binary files … differ` stubs and compiler
-> intermediates (`*.s`, `*.ll`, `*.ptx`, `*.cubin`, `*.bc`) — so the verified
-> `best→candidate` patch applies cleanly and the lineage stays source-only. AVO
+> from captured patches — binary `Binary files … differ` stubs, compiler
+> intermediates (`*.s`, `*.ll`, `*.ptx`, `*.cubin`, `*.bc`), and JIT runtime
+> caches (`.triton_cache/`, `.triton/`, `triton_cache/`, `torch_compile_cache/`,
+> `.inductor_cache/`, `flydsl_cache/`, `.aiter_jit/`; one shared list in
+> `generated_artifacts.py`, also seeded into the bootstrap `.gitignore`) — so the
+> verified `best→candidate` patch applies cleanly and the lineage stays
+> source-only. Leaving JIT caches in a patch makes `git apply` abort with
+> "already exists in working directory" once the kernel is recompiled. AVO
 > also sets `GEAK_PROTECT_TEST_FILES=1`, which strips edits to test/harness files
 > (`conftest.py`, `test_*.py`, `*_test.py`, `*harness*.py`, `task_runner.py`) from
 > the patch: since verification re-applies the patch onto a clean base, an agent

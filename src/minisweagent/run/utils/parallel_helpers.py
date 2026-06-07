@@ -29,6 +29,7 @@ from minisweagent.run.task_file import (
     create_worktree,
     create_worktree_with_patch,
 )
+from minisweagent.run.utils.generated_artifacts import jit_cache_diff_basename_excludes
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +197,11 @@ def bootstrap_git_repo(repo_path: Path, console=None) -> bool:
         )
 
         gitignore_path = repo_path / ".gitignore"
+        # JIT runtime caches (.triton_cache/, flydsl_cache/, ...) leak into
+        # patches and later abort ``git apply`` with "already exists in working
+        # directory". Source the dir names from the shared helper so this list
+        # never drifts from the patch-strip / diff-exclude logic.
+        jit_cache_ignores = [f"{name}/" for name in jit_cache_diff_basename_excludes()]
         gitignore_content = "\n".join(
             [
                 "# GEAK auto-generated gitignore for build artifacts",
@@ -231,6 +237,8 @@ def bootstrap_git_repo(repo_path: Path, console=None) -> bool:
                 "*.egg-info/",
                 ".geak_resolved/",
                 "traj.json",
+                # JIT runtime caches (Triton / torch inductor / aiter / flydsl)
+                *jit_cache_ignores,
             ]
         )
         if gitignore_path.exists():

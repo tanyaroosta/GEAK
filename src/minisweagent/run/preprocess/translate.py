@@ -215,6 +215,10 @@ def run_translation(
         "translation_tokens": None,
         "translation_model_calls": None,
         "translation_errors": [],
+        "translation_fallback_gate": "off",
+        "translation_fallback_gate_count": 0,
+        "translation_fallback_gate_ops": [],
+        "translation_fallback_retries_used": 0,
     }
 
     # -- Detect translation pair --
@@ -338,14 +342,42 @@ def run_translation(
     _re = os.environ.get("GEAK_REVIEW_RETRY_ON_EFFICIENCY")
     review_retry_on_efficiency = (_re == "1") if _re is not None else pair.review_retry_on_efficiency
 
+    # -- Resolve enforced fallback-gate flags (deterministic post-round self-verification) --
+    # Mirrors the perf-regression gate: after correctness+perf pass, a deterministic
+    # scan gates on illegitimate PyTorch compute fallbacks. Uses its OWN retry budget
+    # (separate from max_attempts) so correctness rounds are not cannibalised. On budget
+    # exhaustion it is SOFT (pass_flag): the kernel still ships, but is flagged + counted.
+    fallback_gate_enabled = os.environ.get("GEAK_FALLBACK_GATE") == "1"
+    try:
+        max_fallback_retries = int(os.environ.get("GEAK_MAX_FALLBACK_RETRIES", "2"))
+    except ValueError:
+        max_fallback_retries = 2
+    fallback_retry_style = os.environ.get("GEAK_FALLBACK_RETRY_STYLE", "regen").strip().lower()
+    if fallback_retry_style not in ("surgical", "regen"):
+        fallback_retry_style = "regen"
+
     # -- Translation loop --
     best_attempt: Path | None = None
     best_attempt_errors: list[str] = []
     first_passing_code: str | None = None
+    first_passing_gate: dict | None = None
+    fallback_retries_used = 0
+    correctness_attempts = 0
+    gate_retry_pending = False
     t0 = time.monotonic()
 
-    for round_num in range(1, pair.max_attempts + 1):
-        _print(f"  Round {round_num}/{pair.max_attempts}...")
+    # Total iterations = correctness budget (max_attempts) + separate fallback-gate budget.
+    for round_num in range(1, pair.max_attempts + (max_fallback_retries if fallback_gate_enabled else 0) + 1):
+        # A gate retry does not consume the correctness budget; only correctness/perf
+        # attempts do. Stop once the correctness budget is spent.
+        if not gate_retry_pending:
+            correctness_attempts += 1
+            if correctness_attempts > pair.max_attempts:
+                break
+        gate_retry_pending = False
+
+        _print(f"  Round {round_num} (correctness attempt {correctness_attempts}/{pair.max_attempts}"
+               f"{f', fallback retry {fallback_retries_used}/{max_fallback_retries}' if fallback_gate_enabled else ''})...")
 
         round_task = task
         if round_num > 1 and best_attempt_errors:
@@ -451,6 +483,44 @@ def run_translation(
             # -- Save the first passing candidate --
             if first_passing_code is None:
                 first_passing_code = candidate_path.read_text()
+                if fallback_gate_enabled:
+                    first_passing_gate = _scan_illegitimate_fallbacks(first_passing_code)
+
+            # -- Enforced fallback gate (deterministic self-verification) --
+            # Runs after correctness+perf pass, mirroring the perf gate. On illegitimate
+            # compute fallbacks it retries within its OWN budget; on budget exhaustion it
+            # is SOFT (pass_flag) — ship the candidate but flag + count the fallbacks.
+            if fallback_gate_enabled:
+                gate_info = _scan_illegitimate_fallbacks(candidate_path.read_text())
+                if gate_info["count"] > 0:
+                    if fallback_retries_used < max_fallback_retries:
+                        fallback_retries_used += 1
+                        result["translation_fallback_retries_used"] = fallback_retries_used
+                        _print(
+                            f"  FALLBACK GATE: {gate_info['count']} illegitimate "
+                            f"({', '.join(gate_info['ops'])}) — retry "
+                            f"{fallback_retries_used}/{max_fallback_retries} (style={fallback_retry_style})"
+                        )
+                        result["translation_success"] = False
+                        result["translation_kernel_path"] = None
+                        best_attempt_errors.append(
+                            _format_fallback_gate_feedback(
+                                gate_info, candidate_path, fallback_retry_style
+                            )
+                        )
+                        gate_retry_pending = True
+                        continue
+                    # Budget exhausted: soft pass_flag — ship this passing candidate, flagged.
+                    _print(
+                        f"  FALLBACK GATE: budget exhausted ({max_fallback_retries}); "
+                        f"shipping FLAGGED with {gate_info['count']} unresolved "
+                        f"({', '.join(gate_info['ops'])})"
+                    )
+                    result["translation_fallback_gate"] = "unresolved"
+                    result["translation_fallback_gate_count"] = gate_info["count"]
+                    result["translation_fallback_gate_ops"] = gate_info["ops"]
+                else:
+                    result["translation_fallback_gate"] = "clean"
 
             # -- Self-review: audit ops + efficiency --
             if not do_self_review:
@@ -512,13 +582,22 @@ def run_translation(
     elapsed = time.monotonic() - t0
     result["translation_elapsed_s"] = round(elapsed, 1)
 
-    # -- Fallback: restore first passing candidate if review retries exhausted rounds --
+    # -- Fallback: restore first passing candidate if review/gate retries exhausted rounds --
     if not result["translation_success"] and first_passing_code is not None:
-        _print("  Restoring first passing candidate (review retries exhausted)")
+        _print("  Restoring first passing candidate (review/gate retries exhausted)")
         candidate_path.write_text(first_passing_code)
         result["translation_success"] = True
         result["translation_kernel_path"] = str(candidate_path)
         result["translation_self_review"] = "accepted_with_issues"
+        # Soft pass_flag: the restored candidate is the first one that passed
+        # correctness+perf; surface its illegitimate-fallback count for the merge gate.
+        if fallback_gate_enabled and first_passing_gate is not None:
+            if first_passing_gate["count"] > 0:
+                result["translation_fallback_gate"] = "unresolved"
+                result["translation_fallback_gate_count"] = first_passing_gate["count"]
+                result["translation_fallback_gate_ops"] = first_passing_gate["ops"]
+            else:
+                result["translation_fallback_gate"] = "clean"
 
     if not result["translation_success"] and best_attempt and best_attempt.exists():
         saved = output_dir / f"best_attempt_{candidate_filename}"
@@ -658,6 +737,119 @@ _GEMM_OPS = frozenset(
         "torch.addmm",
     }
 )
+
+# Bare `@` matmul operator (a @ b). Decorators start the lstrip'd line with `@`
+# and have no operand before the `@`, so they don't match. `@=` is excluded.
+_MATMUL_AT_RE = re.compile(r"[\w\)\]]\s*@\s*(?!=)[\w\(]")
+
+# A line carrying this marker is an explicitly hand-justified fallback (e.g. a rare
+# non-flash head_dim>256 bmm) and is NOT counted as illegitimate.
+_FALLBACK_JUSTIFIED_MARKER = "# fallback justified:"
+
+# op -> the native FlyDSL path the agent should use instead (for retry feedback).
+_NATIVE_REPLACEMENTS = {
+    "torch.bmm": "build_flash_attn_func_module (attention Q@K^T / attn@V) or reshape (B,M,K)->(B*M,K) + compile_preshuffle_gemm_a8",
+    "torch.baddbmm": "build_flash_attn_func_module, or compile_preshuffle_gemm_a8 + bias add",
+    "torch.addmm": "compile_preshuffle_gemm_a8 (+ fused bias epilogue, or a small @flyc.kernel bias add)",
+    "torch.mm": "compile_preshuffle_gemm_a8",
+    "torch.matmul": "compile_preshuffle_gemm_a8",
+    "@": "compile_preshuffle_gemm_a8 (the matmul operator must not remain in forward())",
+    "torch.softmax": "build_softmax_module",
+    "softmax": "build_softmax_module",
+    "F.softmax": "build_softmax_module",
+    "F.scaled_dot_product_attention": "build_flash_attn_func_module",
+    "F.layer_norm": "build_layernorm_module",
+    "layer_norm": "build_layernorm_module",
+    "F.linear": "compile_preshuffle_gemm_a8 (+ bias)",
+    "sqrt": "fold 1/sqrt(d) as a Python/T.f32 constant or compute it inside @flyc.kernel",
+    "rsqrt": "fold as a constant or compute it inside @flyc.kernel",
+}
+
+
+def _replacement_for(op: str) -> str:
+    if op in _NATIVE_REPLACEMENTS:
+        return _NATIVE_REPLACEMENTS[op]
+    base = op.split(".")[-1]
+    if base in _NATIVE_REPLACEMENTS:
+        return _NATIVE_REPLACEMENTS[base]
+    return "implement it natively in @flyc.kernel (no PyTorch GPU-compute in forward())"
+
+
+def _scan_illegitimate_fallbacks(code: str) -> dict:
+    """Strict scan for ILLEGITIMATE PyTorch compute fallbacks (the gate metric).
+
+    Extends ``_scan_compute_fallbacks`` with the bare ``@`` matmul operator and
+    applies the strict allowlist: genuine no-equivalent ops (``_NO_EQUIVALENT_OPS``:
+    Conv3d/AvgPool2d), structural data-movement (``F.pad``/``F.unfold`` for im2col,
+    which are already absent from the compute regex), and any op on a line carrying a
+    ``# fallback justified:`` marker are NOT counted. Everything else has a native
+    FlyDSL path and is illegitimate.
+
+    Returns ``{"count": int, "ops": sorted unique list}``.
+    """
+    lines = code.splitlines()
+    in_excluded_method = False
+    in_any_method = False
+    ops: list[str] = []
+
+    for line in lines:
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        if _FALLBACK_JUSTIFIED_MARKER in line:
+            continue
+
+        method_match = _METHOD_RE.match(line)
+        if method_match:
+            in_excluded_method = method_match.group(1) in ("__init__", "build_model")
+            in_any_method = True
+            continue
+
+        if not in_any_method or in_excluded_method:
+            continue
+
+        for match in _COMPUTE_OPS_RE.finditer(line):
+            op = match.group(0).rstrip("(").strip()
+            if op in _NO_EQUIVALENT_OPS:
+                continue
+            ops.append(op)
+        for match in _TENSOR_METHOD_OPS_RE.finditer(line):
+            ops.append(match.group(0).lstrip(".").rstrip("(").strip())
+        if not stripped.startswith("@"):
+            for _ in _MATMUL_AT_RE.finditer(line):
+                ops.append("@")
+
+    return {"count": len(ops), "ops": sorted(set(ops))}
+
+
+def _format_fallback_gate_feedback(gate_info: dict, candidate_path: Path, style: str) -> str:
+    """Structured retry feedback enumerating each illegitimate op + its native path."""
+    lines = [
+        "FALLBACK GATE failed: your translation still calls PyTorch for GPU compute "
+        "that has a native FlyDSL path. Replace each of these (the kernel will not pass "
+        "the zero-illegitimate-fallback gate otherwise):",
+    ]
+    for op in gate_info["ops"]:
+        lines.append(f"  - `{op}` -> {_replacement_for(op)}")
+    lines.append(
+        "Keep numerical correctness identical and do not regress performance. If (and "
+        "only if) a `torch.bmm` is a genuine activation-x-activation matmul where flash "
+        "attention cannot fit (head_dim>256 or non-softmax), annotate that exact line "
+        "with a trailing `# fallback justified: <reason>` comment and it will be accepted."
+    )
+    if style == "surgical":
+        try:
+            current = candidate_path.read_text()
+        except Exception:
+            current = ""
+        lines.append(
+            "\nEdit ONLY the lines containing the ops listed above; keep every other "
+            "line byte-for-byte identical. Here is your current translation:\n"
+            f"```python\n{current}\n```"
+        )
+    else:
+        lines.append("\nProduce a corrected full translation that removes these fallbacks.")
+    return "\n".join(lines)
 
 
 def _detect_approved_fallbacks(

@@ -318,7 +318,7 @@ def preflight_commandment_contract(
     gpu_ids: list[int] | int,
     *,
     output_dir: Path | None = None,
-    timeout_s: int = 600,
+    timeout_s: int | None = None,
 ) -> None:
     """Smoke-test SETUP + CORRECTNESS once before fanning out sub-agents.
 
@@ -332,6 +332,11 @@ def preflight_commandment_contract(
 
     Skipped silently when ``GEAK_SKIP_COMMANDMENT_PREFLIGHT=1`` is set.
 
+    The per-attempt timeout defaults to 600s; override it with
+    ``timeout_s`` or the ``GEAK_PREFLIGHT_TIMEOUT`` env var (seconds). Heavy
+    kernels whose first-compile SETUP+CORRECTNESS exceeds 600s need this raised,
+    otherwise preflight times out (``rc=None``) and aborts the run.
+
     Raises
     ------
     CommandmentExecutionError
@@ -341,6 +346,14 @@ def preflight_commandment_contract(
     if os.environ.get("GEAK_SKIP_COMMANDMENT_PREFLIGHT", "").strip() == "1":
         logger.info("preflight_commandment_contract: skipped (GEAK_SKIP_COMMANDMENT_PREFLIGHT=1)")
         return
+
+    # Resolve the per-attempt timeout: explicit arg > GEAK_PREFLIGHT_TIMEOUT > 600.
+    if timeout_s is None:
+        try:
+            timeout_s = int(os.environ.get("GEAK_PREFLIGHT_TIMEOUT", "600"))
+        except ValueError:
+            logger.warning("preflight_commandment_contract: invalid GEAK_PREFLIGHT_TIMEOUT; using 600s")
+            timeout_s = 600
 
     if not commandment_path.exists():
         raise CommandmentExecutionError("PREFLIGHT", None, f"COMMANDMENT.md not found at {commandment_path}")

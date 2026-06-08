@@ -181,6 +181,43 @@ avo:
 The wall-clock caps come from `run.budgets.{quick,full}` (the `full` mode is
 overridden to 7 days in `geak_avo.yaml`).
 
+### Timeouts for slow kernels (env vars)
+
+Heavy kernels (e.g. flashmla / large Triton or HIP kernels) can be slow to
+**compile and run on the first pass**, which makes the baseline / preflight /
+profile stages time out. Each stage has its own per-attempt timeout you can
+raise via env vars — no code or config change needed. Export them **before**
+launching `geak-avo` (they are inherited by the `geak --preprocess-only`
+subprocess and every step):
+
+| Env var | Default | Controls | Symptom when too low |
+|---------|---------|----------|----------------------|
+| `GEAK_PREFLIGHT_TIMEOUT` | `600` | COMMANDMENT preflight smoke test (`SETUP`+`CORRECTNESS`, run once before optimizing) | `COMMANDMENT PREFLIGHT failed (rc=None): ... timed out after 600 seconds` |
+| `GEAK_BENCH_TIMEOUT` | `600` | baseline **correctness gate** *and* **benchmark** (gate reads this first) | `baseline_metrics.json` has `median_ms: null`, `samples_ms: []` → no speedup measurable → nothing commits |
+| `GEAK_PROFILE_TIMEOUT` | `120` | profiler-mcp invocation per profile | profile stage hangs / aborts |
+
+```bash
+# Example: give a heavy flashmla kernel up to 40 min per compile/run stage
+export GEAK_PREFLIGHT_TIMEOUT=2400
+export GEAK_BENCH_TIMEOUT=2400
+export GEAK_PROFILE_TIMEOUT=600
+geak-avo --repo <path> --task "<goal incl. metric>" --mode full
+```
+
+> **Pair these with the wall-clock budget.** Raising a per-stage timeout alone
+> isn't enough if preprocess then blows its overall soft/hard cap. For very slow
+> kernels also raise `run.budgets.<mode>.total_s` / `preprocess_soft_cap_s` /
+> `preprocess_hard_cap_fraction` in `geak.yaml` (preprocess runs as a `geak`
+> subprocess and reads `geak.yaml`, **not** `geak_avo.yaml`). Keep
+> `preprocess_soft_cap_s < total_s × preprocess_hard_cap_fraction`.
+
+Related escape hatches (skip rather than extend):
+
+| Env var | Effect |
+|---------|--------|
+| `GEAK_SKIP_COMMANDMENT_PREFLIGHT=1` | skip the preflight smoke test entirely (per-step verification still runs `SETUP`+`CORRECTNESS`) |
+| `GEAK_SKIP_CORRECTNESS_GATE=1` | skip the baseline correctness gate and benchmark even a correctness-failing kernel |
+
 ### Feature switches (`use_rag`, `use_profiling`)
 
 Both default **on**; set either to `false` to speed up / simplify test runs.
@@ -394,7 +431,9 @@ design (conflicts with the per-step worktree reset).
 |---------|--------------------|
 | `No run.budgets.<mode>` error | Custom `--config` dropped the `run.budgets` block; keep `geak.yaml` defaults. |
 | Preprocess produced no `COMMANDMENT.md` | The `geak --preprocess-only` step failed; run it manually to inspect, or pass an existing prepared dir via `-o`. |
-| No commits after many steps | Check `attempts.jsonl` — correctness failures or unverified benchmarks never commit. Confirm the harness emits a parseable speedup. |
+| `COMMANDMENT PREFLIGHT failed (rc=None) ... timed out after 600 seconds` | Heavy first-compile kernel. Raise `GEAK_PREFLIGHT_TIMEOUT` (see *Timeouts for slow kernels*), or `GEAK_SKIP_COMMANDMENT_PREFLIGHT=1` to bypass. |
+| `baseline_metrics.json` empty (`median_ms: null`) → no commits | Baseline correctness gate / benchmark timed out or failed. Raise `GEAK_BENCH_TIMEOUT`; if it's a real correctness failure, fix the baseline kernel/harness (or `GEAK_SKIP_CORRECTNESS_GATE=1`). |
+| No commits after many steps | Check `attempts.jsonl` — correctness failures or unverified benchmarks never commit. Confirm the harness emits a parseable speedup, and that the baseline has a valid `median_ms`. |
 | Supervisor never re-plans | Lower the `avo.stagnation` thresholds in a `--config` override. |
 
 ---

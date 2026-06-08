@@ -284,3 +284,72 @@ class TestPreflight:
                 harness_path=str(tmp_path / "h.py"),
                 gpu_ids=0,
             )
+
+    @pytest.mark.parametrize(
+        "env_val, expected",
+        [(None, 600), ("2400", 2400), ("bad", 600)],
+    )
+    def test_preflight_timeout_from_env(self, tmp_path, monkeypatch, env_val, expected):
+        """GEAK_PREFLIGHT_TIMEOUT overrides the 600s default (invalid → 600)."""
+        from minisweagent.run.postprocess import evaluation
+
+        monkeypatch.delenv("GEAK_SKIP_COMMANDMENT_PREFLIGHT", raising=False)
+        if env_val is None:
+            monkeypatch.delenv("GEAK_PREFLIGHT_TIMEOUT", raising=False)
+        else:
+            monkeypatch.setenv("GEAK_PREFLIGHT_TIMEOUT", env_val)
+
+        cm = tmp_path / "COMMANDMENT.md"
+        cm.write_text("## SETUP\n## CORRECTNESS\n")
+
+        seen: dict = {}
+
+        def _capture(*args, **kwargs):
+            seen["timeout"] = kwargs.get("timeout")
+            return _completed(0, stdout="ok")
+
+        with patch(
+            "minisweagent.run.postprocess.evaluation.build_eval_script",
+            return_value=str(tmp_path / "fake.sh"),
+        ), patch(
+            "minisweagent.run.postprocess.evaluation.subprocess.run",
+            side_effect=_capture,
+        ):
+            evaluation.preflight_commandment_contract(
+                cm,
+                repo_root=str(tmp_path),
+                harness_path=str(tmp_path / "h.py"),
+                gpu_ids=0,
+            )
+        assert seen["timeout"] == expected
+
+    def test_preflight_explicit_timeout_arg_wins_over_env(self, tmp_path, monkeypatch):
+        from minisweagent.run.postprocess import evaluation
+
+        monkeypatch.delenv("GEAK_SKIP_COMMANDMENT_PREFLIGHT", raising=False)
+        monkeypatch.setenv("GEAK_PREFLIGHT_TIMEOUT", "2400")
+
+        cm = tmp_path / "COMMANDMENT.md"
+        cm.write_text("## SETUP\n## CORRECTNESS\n")
+
+        seen: dict = {}
+
+        def _capture(*args, **kwargs):
+            seen["timeout"] = kwargs.get("timeout")
+            return _completed(0, stdout="ok")
+
+        with patch(
+            "minisweagent.run.postprocess.evaluation.build_eval_script",
+            return_value=str(tmp_path / "fake.sh"),
+        ), patch(
+            "minisweagent.run.postprocess.evaluation.subprocess.run",
+            side_effect=_capture,
+        ):
+            evaluation.preflight_commandment_contract(
+                cm,
+                repo_root=str(tmp_path),
+                harness_path=str(tmp_path / "h.py"),
+                gpu_ids=0,
+                timeout_s=999,
+            )
+        assert seen["timeout"] == 999

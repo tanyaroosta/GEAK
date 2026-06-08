@@ -7,7 +7,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.compiler.kernel_function import CompilationContext
 
-from flydsl.expr import range_constexpr
+from flydsl.expr import range_constexpr, const_expr
 from flydsl.runtime.device import get_rocm_arch as get_hip_arch
 from flydsl.utils.smem_allocator import SmemAllocator, SmemPtr
 
@@ -19,7 +19,7 @@ from flydsl.expr import buffer_ops, rocdl
 
 
 from flydsl.expr.typing import T
-from flydsl.compiler.protocol import fly_values
+from flydsl.compiler.protocol import extract_to_ir_values as fly_values
 from typing import Optional
 
 
@@ -359,28 +359,14 @@ def compile_preshuffle_gemm_a8(
         base_ptr_pong = allocator_pong.get_base()
         base_ptr_ping = allocator_ping.get_base()
 
-        if lds_stage == 2:
-            lds_a_pong = SmemPtr(
-                base_ptr_pong, lds_pong_offset, _elem_type(), shape=(tile_m * tile_k,)
+        lds_a_pong = SmemPtr(
+                base_ptr_pong, lds_pong_offset if lds_stage == 2 else lds_alloc_offset, _elem_type(), shape=(tile_m * tile_k,) if lds_stage == 2 else (lds_total_elems,)
             ).get()
-            lds_a_ping = SmemPtr(
+        lds_a_ping = (SmemPtr(
                 base_ptr_ping, lds_ping_offset, _elem_type(), shape=(tile_m * tile_k,)
-            ).get()
-
-            if use_cshuffle_epilog:
-                lds_out = SmemPtr(
-                    base_ptr_pong, lds_pong_offset, _out_elem(), shape=(tile_m * tile_n,)
-                ).get()
-            else:
-                lds_out = None
-        else:
-            lds_a_ptr = SmemPtr(
-                base_ptr_pong, lds_alloc_offset, _elem_type(), shape=(lds_total_elems,)
-            )
-            lds_a_pong = lds_a_ptr.get()
-            lds_a_ping = lds_a_pong
-            lds_out = (
-                SmemPtr(base_ptr_pong, lds_alloc_offset, _out_elem(), shape=(tile_m * tile_n,)).get()
+            ).get() if lds_stage == 2 else lds_a_pong)
+        lds_out = (
+                SmemPtr(base_ptr_pong, lds_pong_offset if lds_stage == 2 else lds_alloc_offset, _out_elem(), shape=(tile_m * tile_n,)).get()
                 if use_cshuffle_epilog
                 else None
             )
@@ -476,11 +462,11 @@ def compile_preshuffle_gemm_a8(
             b_i64x2 = vector.bitcast(T.i64x2, b16)
             b0_i64 = vector.extract(b_i64x2, static_position=[0], dynamic_position=[])
             b1_i64 = vector.extract(b_i64x2, static_position=[1], dynamic_position=[])
-            if not is_f16_or_bf16:
+            if const_expr(not is_f16_or_bf16):
                 return b0_i64, b1_i64
             b0_v1 = vector.from_elements(T.vec(1, T.i64), [b0_i64])
             b1_v1 = vector.from_elements(T.vec(1, T.i64), [b1_i64])
-            if is_f16:
+            if const_expr(is_f16):
                 return vector.bitcast(T.f16x4, b0_v1), vector.bitcast(T.f16x4, b1_v1)
             return vector.bitcast(T.i16x4, b0_v1), vector.bitcast(T.i16x4, b1_v1)
 
@@ -494,7 +480,7 @@ def compile_preshuffle_gemm_a8(
             return _extract_b_packs(b16)
 
         def load_b_packs_k64(base_k, ku: int, ni: int):
-            if is_int4:
+            if const_expr(is_int4):
                 ki0 = (ku * 2) + 0
                 ki1 = (ku * 2) + 1
                 return load_b_pack(base_k, ki0, ni), load_b_pack(base_k, ki1, ni)
@@ -511,7 +497,7 @@ def compile_preshuffle_gemm_a8(
             return _extract_b_packs(b16)
 
         def load_b_tile(base_k):
-            if not is_int4 and not is_f16_or_bf16:
+            if const_expr(not is_int4 and not is_f16_or_bf16):
                 base_k_bytes = base_k * elem_bytes
                 k0_base = base_k_bytes // c64_b
                 k_dwords = []
@@ -558,12 +544,12 @@ def compile_preshuffle_gemm_a8(
             a0_i64 = vector.extract(a_i64x2, static_position=[0], dynamic_position=[])
             a1_i64 = vector.extract(a_i64x2, static_position=[1], dynamic_position=[])
 
-            if not is_f16_or_bf16:
+            if const_expr(not is_f16_or_bf16):
                 return a0_i64, a1_i64
 
             a0_v1 = vector.from_elements(T.vec(1, T.i64), [a0_i64])
             a1_v1 = vector.from_elements(T.vec(1, T.i64), [a1_i64])
-            if is_f16:
+            if const_expr(is_f16):
                 return vector.bitcast(T.f16x4, a0_v1), vector.bitcast(T.f16x4, a1_v1)
             return vector.bitcast(T.i16x4, a0_v1), vector.bitcast(T.i16x4, a1_v1)
 
@@ -641,7 +627,7 @@ def compile_preshuffle_gemm_a8(
                 global_byte_idx = row_a_global * k_bytes_factor + (base_k_div4 * c4 + col_a_local_sw)
                 global_offset = arith.index_cast(T.i32, global_byte_idx)
 
-                if i == 0:
+                if const_expr(i == 0):
                     lds_base = memref_dialect.extract_aligned_pointer_as_index(lds_buffer)
                     lds_ptr_base = buffer_ops.create_llvm_ptr(arith.index_cast(T.i64, lds_base), address_space=3)
                     lds_ptr = buffer_ops.get_element_ptr(lds_ptr_base, wave_offset)
@@ -686,7 +672,7 @@ def compile_preshuffle_gemm_a8(
 
         # ── FP4 scale pre-fetch (outside compute_tile for latency hiding) ──
         _fp4_tilek128 = False
-        if is_fp4:
+        if const_expr(is_fp4):
             _fp4_pack_M_outer = 2
             _fp4_pack_N_outer = 2
             _fp4_pack_K_outer = 2
@@ -749,7 +735,7 @@ def compile_preshuffle_gemm_a8(
         # ── Compute tile (MFMA) ───────────────────────────────────────────
         def compute_tile(accs_in, b_tile_in, lds_buffer, *, is_last_tile=False, a0_prefetch=None, fp4_scales=None, fp4_scale_half=0):
             scales_pf = {}
-            if is_last_tile and (not is_f16_or_bf16):
+            if const_expr(is_last_tile and (not is_f16_or_bf16)):
                 s_b_vals = []
                 for ni in range_constexpr(num_acc_n):
                     col_g = by_n + n_tile_base + (ni * 16) + lane_mod_16
@@ -773,8 +759,8 @@ def compile_preshuffle_gemm_a8(
                 str(gpu_arch).startswith("gfx95")
                 and (not is_int8) and (not is_int4) and (not is_f16_or_bf16)
             )
-            if use_mfma_scale_128:
-                if (int(tile_k) % 128) != 0:
+            if const_expr(use_mfma_scale_128):
+                if const_expr((int(tile_k) % 128) != 0):
                     raise ValueError(
                         f"tile_k must be divisible by 128 for mfma_scale_x128, got tile_k={tile_k}"
                     )
@@ -796,7 +782,7 @@ def compile_preshuffle_gemm_a8(
                     v4 = vector.from_elements(T.vec(4, T.i64), [x0, x1, x2, x3])
                     return vector.bitcast(T.vec(8, T.i32), v4)
 
-                if is_fp4:
+                if const_expr(is_fp4):
                     _fp4_a_sc, _fp4_b_sc = fp4_scales if fp4_scales else ([], [])
                     ku128_iters = 1 if _fp4_tilek128 else _k_unroll_packed
                     ikxdl_iters = 1 if _fp4_tilek128 else _fp4_pack_K
@@ -817,7 +803,7 @@ def compile_preshuffle_gemm_a8(
                                     for imxdl in range_constexpr(_fp4_pack_M):
                                         mi_idx = mi_p * _fp4_pack_M + imxdl
                                         curr_row_a_lds = row_a_lds + (mi_idx * 16)
-                                        if (a0_prefetch is not None) and (k_idx == 0) and (mi_idx == 0):
+                                        if const_expr((a0_prefetch is not None) and (k_idx == 0) and (mi_idx == 0)):
                                             a0, a1 = a0_prefetch
                                         else:
                                             a0, a1 = lds_load_packs_k64(curr_row_a_lds, col_base, lds_buffer)
@@ -828,7 +814,7 @@ def compile_preshuffle_gemm_a8(
                                             b1 = b_packs1[ni_idx]
                                             b128 = pack_i64x4_to_i32x8(b0, b1, c0_i64, c0_i64)
                                             acc_idx = mi_idx * num_acc_n + ni_idx
-                                            if not _fp4_use_scheduler:
+                                            if const_expr(not _fp4_use_scheduler):
                                                 rocdl.sched_barrier(0)
                                             current_accs_list[acc_idx] = rocdl.mfma_scale_f32_16x16x128_f8f6f4(
                                                 mfma_res_ty,
@@ -848,7 +834,7 @@ def compile_preshuffle_gemm_a8(
 
                         for mi in range_constexpr(m_repeat):
                             curr_row_a_lds = row_a_lds + (mi * 16)
-                            if (a0_prefetch is not None) and (ku0 == 0) and (mi == 0):
+                            if const_expr((a0_prefetch is not None) and (ku0 == 0) and (mi == 0)):
                                 a0, a1 = a0_prefetch
                             else:
                                 a0, a1 = lds_load_packs_k64(curr_row_a_lds, col_base0, lds_buffer)
@@ -869,11 +855,11 @@ def compile_preshuffle_gemm_a8(
                 return current_accs_list, scales_pf
 
             mfma_res_ty = T.i32x4 if is_int8 else T.f32x4
-            if is_int8:
+            if const_expr(is_int8):
                 mfma_fn = mfma_i32_k32
-            elif is_f16:
+            elif const_expr(is_f16):
                 mfma_fn = rocdl.mfma_f32_16x16x16f16
-            elif is_bf16:
+            elif const_expr(is_bf16):
                 mfma_fn = rocdl.mfma_f32_16x16x16bf16_1k
             else:
                 mfma_fn = rocdl.mfma_f32_16x16x32_fp8_fp8
@@ -891,7 +877,7 @@ def compile_preshuffle_gemm_a8(
                 col_base = col_offset_base_bytes + ki64
                 for mi in range_constexpr(m_repeat):
                     curr_row_a_lds = row_a_lds + (mi * 16)
-                    if (a0_prefetch is not None) and (ku == 0) and (mi == 0):
+                    if const_expr((a0_prefetch is not None) and (ku == 0) and (mi == 0)):
                         a0, a1 = a0_prefetch
                     else:
                         a0, a1 = lds_load_packs_k64(curr_row_a_lds, col_base, lds_buffer)
@@ -907,21 +893,21 @@ def compile_preshuffle_gemm_a8(
         vec1_out = T.vec(1, _out_elem())
 
         def store_output(final_accs, scales):
-            if is_f16_or_bf16 or is_fp4:
+            if const_expr(is_f16_or_bf16 or is_fp4):
                 s_b_vals = None
                 s_a_vecs = None
             else:
                 s_b_vals = scales["s_b_vals"]
                 s_a_vecs = scales["s_a_vecs"]
 
-            if use_cshuffle_epilog:
-                if lds_out is None:
+            if const_expr(use_cshuffle_epilog):
+                if const_expr(lds_out is None):
                     raise RuntimeError("use_cshuffle_epilog=True but lds_out is not allocated.")
                 gpu.barrier()
 
                 def write_row_to_lds(*, mi, ii, row_in_tile, row, row_base_lds,
                                      col_base_local, num_acc_n, lds_out):
-                    if _needs_per_token_scale:
+                    if const_expr(_needs_per_token_scale):
                         s_a_vec4 = s_a_vecs[mi]
                         s_a = vector.extract(s_a_vec4, static_position=[ii], dynamic_position=[])
                     for ni in range_constexpr(num_acc_n):
@@ -929,11 +915,11 @@ def compile_preshuffle_gemm_a8(
                         acc_idx = mi * num_acc_n + ni
                         acc = final_accs[acc_idx]
                         val = vector.extract(acc, static_position=[ii], dynamic_position=[])
-                        if is_int8:
+                        if const_expr(is_int8):
                             val = arith.sitofp(T.f32, val)
-                        if is_f16_or_bf16 or is_fp4:
+                        if const_expr(is_f16_or_bf16 or is_fp4):
                             val_s = val
-                        elif _needs_per_token_scale:
+                        elif const_expr(_needs_per_token_scale):
                             val_s = (val * s_a) * s_b_vals[ni]
                         else:
                             val_s = val
@@ -947,7 +933,7 @@ def compile_preshuffle_gemm_a8(
                     idx_out = row * c_n + col_g0
                     byte_off = idx_out * 2
                     e_vec = 4 if (int(tile_n) % (32 * 4)) == 0 else 2
-                    if e_vec == 4:
+                    if const_expr(e_vec == 4):
                         frag_i32x2 = vector.bitcast(T.vec(2, T.i32), frag)
                         buffer_ops.buffer_store(frag_i32x2, c_rsrc, byte_off, offset_is_bytes=True)
                     else:
@@ -968,7 +954,7 @@ def compile_preshuffle_gemm_a8(
                 return
 
             def body_row(*, mi, ii, row_in_tile, row):
-                if _needs_per_token_scale:
+                if const_expr(_needs_per_token_scale):
                     s_a_vec4 = s_a_vecs[mi]
                     s_a = vector.extract(s_a_vec4, static_position=[ii], dynamic_position=[])
                 col_base = by_n + n_tile_base + lane_mod_16
@@ -977,11 +963,11 @@ def compile_preshuffle_gemm_a8(
                     acc_idx = mi * num_acc_n + ni
                     acc = final_accs[acc_idx]
                     val = vector.extract(acc, static_position=[ii], dynamic_position=[])
-                    if is_int8:
+                    if const_expr(is_int8):
                         val = arith.sitofp(T.f32, val)
-                    if is_f16_or_bf16 or is_fp4:
+                    if const_expr(is_f16_or_bf16 or is_fp4):
                         val_s = val
-                    elif _needs_per_token_scale:
+                    elif const_expr(_needs_per_token_scale):
                         val_s = (val * s_a) * s_b_vals[ni]
                     else:
                         val_s = val
@@ -1001,9 +987,9 @@ def compile_preshuffle_gemm_a8(
             import math as _math
 
             def _build_scheduler(numer: int, denom: int):
-                if denom <= 0:
+                if const_expr(denom <= 0):
                     return []
-                if numer <= 0:
+                if const_expr(numer <= 0):
                     return [0] * denom
                 out = []
                 prev = 0
@@ -1013,31 +999,31 @@ def compile_preshuffle_gemm_a8(
                     prev = cur
                 return out
 
-            if _is_gfx942:
+            if const_expr(_is_gfx942):
                 mfma_group = num_acc_n
                 mfma_total = (k_unroll * 2) * m_repeat * mfma_group
                 mfma_per_iter = 2 * mfma_group
                 sche_iters = 0 if mfma_per_iter == 0 else (mfma_total // mfma_per_iter)
                 rocdl.sched_dsrd(2)
                 rocdl.sched_mfma(1)
-                if tile_m == 16:
+                if const_expr(tile_m == 16):
                     rocdl.sched_vmem(1)
                 rocdl.sched_mfma(1)
-                if tile_m == 16:
+                if const_expr(tile_m == 16):
                     rocdl.sched_vmem(1)
-                if num_acc_n < 4:
+                if const_expr(num_acc_n < 4):
                     rocdl.sched_dsrd(1)
                     rocdl.sched_mfma(1)
-                    if tile_m == 16:
+                    if const_expr(tile_m == 16):
                         rocdl.sched_vmem(1)
                     rocdl.sched_dsrd(1)
                     rocdl.sched_mfma(1)
-                    if tile_m == 16:
+                    if const_expr(tile_m == 16):
                         rocdl.sched_vmem(1)
                     rocdl.sched_mfma(1)
                 dswr_tail = num_a_loads
                 dstr_advance = 2
-                if dswr_tail > sche_iters:
+                if const_expr(dswr_tail > sche_iters):
                     dswr_tail = sche_iters
                 dswr_start = max(sche_iters - dswr_tail - dstr_advance, 0)
                 for sche_i in range_constexpr(sche_iters):
@@ -1045,7 +1031,7 @@ def compile_preshuffle_gemm_a8(
                     rocdl.sched_mfma(mfma_group)
                     rocdl.sched_dsrd(1)
                     rocdl.sched_mfma(mfma_group)
-                    if sche_i >= dswr_start - 1:
+                    if const_expr(sche_i >= dswr_start - 1):
                         rocdl.sched_dswr(1)
             else:
                 mfma_group = num_acc_n
@@ -1055,10 +1041,10 @@ def compile_preshuffle_gemm_a8(
                 num_ds_load = num_a_lds_load
                 dswr_tail = num_a_loads
                 dstr_advance = 2
-                if dswr_tail > mfma_total:
+                if const_expr(dswr_tail > mfma_total):
                     dswr_tail = mfma_total
                 num_gmem_loads = num_b_loads + num_a_async_loads
-                if is_fp4 and tile_k != 128:
+                if const_expr(is_fp4 and tile_k != 128):
                     num_fp4_scale_k_groups = 1 if int(tile_k) == 128 else (k_unroll // 2)
                     num_a_scale_loads = num_fp4_scale_k_groups * (m_repeat // 2)
                     num_b_scale_loads = num_fp4_scale_k_groups * (num_acc_n // 2)
@@ -1068,7 +1054,7 @@ def compile_preshuffle_gemm_a8(
                 dvmem_preload_eff = min(int(dvmem_preload), num_gmem_loads)
                 vmem_remaining = num_gmem_loads - dvmem_preload_eff
                 dsrd_remaining = num_ds_load - dsrd_preload_eff
-                if vmem_remaining > 0 and vmem_remaining < mfma_total:
+                if const_expr(vmem_remaining > 0 and vmem_remaining < mfma_total):
                     vmem_schedule = (_build_scheduler(vmem_remaining, vmem_remaining)
                                      + [0] * (mfma_total - vmem_remaining))
                 else:
@@ -1077,38 +1063,38 @@ def compile_preshuffle_gemm_a8(
                 dswr_start = max(mfma_total - dswr_tail - dstr_advance, 0)
                 last_dsrd_mfma_idx = -1
                 for sched_idx in range_constexpr(mfma_total):
-                    if dsrd_schedule[sched_idx]:
+                    if const_expr(dsrd_schedule[sched_idx]):
                         last_dsrd_mfma_idx = sched_idx
                 dswr_start = max(dswr_start, last_dsrd_mfma_idx + 1)
                 idx_ds_read = dsrd_preload_eff
                 idx_gmem_load = dvmem_preload_eff
                 idx_ds_write = 0
-                if dvmem_preload_eff:
+                if const_expr(dvmem_preload_eff):
                     rocdl.sched_vmem(dvmem_preload_eff)
-                if dsrd_preload_eff:
+                if const_expr(dsrd_preload_eff):
                     rocdl.sched_dsrd(dsrd_preload_eff)
                 for mfma_idx in range_constexpr(mfma_total):
                     rocdl.sched_mfma(1)
                     n_dsrd = dsrd_schedule[mfma_idx]
-                    if n_dsrd and (idx_ds_read < num_ds_load):
-                        if idx_ds_read + n_dsrd > num_ds_load:
+                    if const_expr(n_dsrd and (idx_ds_read < num_ds_load)):
+                        if const_expr(idx_ds_read + n_dsrd > num_ds_load):
                             n_dsrd = num_ds_load - idx_ds_read
-                        if n_dsrd:
+                        if const_expr(n_dsrd):
                             rocdl.sched_dsrd(n_dsrd)
                             idx_ds_read += n_dsrd
 
                     n_vmem = vmem_schedule[mfma_idx]
-                    if n_vmem and (idx_gmem_load < num_gmem_loads):
-                        if idx_gmem_load + n_vmem > num_gmem_loads:
+                    if const_expr(n_vmem and (idx_gmem_load < num_gmem_loads)):
+                        if const_expr(idx_gmem_load + n_vmem > num_gmem_loads):
                             n_vmem = num_gmem_loads - idx_gmem_load
-                        if n_vmem:
+                        if const_expr(n_vmem):
                             rocdl.sched_vmem(n_vmem)
                             idx_gmem_load += n_vmem
-                    if (not use_async_copy) and (idx_ds_write < dswr_tail) and (mfma_idx >= dswr_start):
+                    if const_expr((not use_async_copy) and (idx_ds_write < dswr_tail) and (mfma_idx >= dswr_start)):
                         rocdl.sched_dswr(1)
                         idx_ds_write += 1
                 # if any other ds_write is not issued, issue here.
-                if (not use_async_copy) and (idx_ds_write < num_a_loads):
+                if const_expr((not use_async_copy) and (idx_ds_write < num_a_loads)):
                     rocdl.sched_dswr(num_a_loads - idx_ds_write)
                 # for ds_write_idx in range_constexpr(num_a_loads):
                 #     rocdl.sched_dswr(1)
@@ -1138,13 +1124,15 @@ def compile_preshuffle_gemm_a8(
         n_btile = k_unroll * 2 * num_acc_n
         n_a0pf = 2
 
-        if is_fp4:
+        n_fp4_asc = 0
+        n_fp4_bsc = 0
+        if const_expr(is_fp4):
             n_fp4_asc = _k_unroll_packed_outer * _m_repeat_packed_outer
             n_fp4_bsc = _k_unroll_packed_outer * _num_acc_n_packed_outer
 
         def _pack_state(accs_l, bt_flat, a0pf, fp4_scales=None):
             state = list(accs_l) + list(bt_flat) + [a0pf[0], a0pf[1]]
-            if is_fp4:
+            if const_expr(is_fp4):
                 a_scales, b_scales = fp4_scales
                 state.extend(a_scales)
                 state.extend(b_scales)
@@ -1154,7 +1142,7 @@ def compile_preshuffle_gemm_a8(
             accs_l = list(vals[:n_accs])
             bt_flat = list(vals[n_accs:n_accs + n_btile])
             a0pf = (vals[n_accs + n_btile], vals[n_accs + n_btile + 1])
-            if not is_fp4:
+            if const_expr(not is_fp4):
                 return accs_l, bt_flat, a0pf, None
             sc_base = n_accs + n_btile + n_a0pf
             a_scales = list(vals[sc_base:sc_base + n_fp4_asc])
@@ -1165,9 +1153,9 @@ def compile_preshuffle_gemm_a8(
             accs_in, bt_flat_in, a0pf_in, fp4_scales_pong_in = _unpack_state(inner_state)
             b_tile_pong_in = _unflatten_b_tile(bt_flat_in)
 
-            if _fp4_tilek128:
+            if const_expr(_fp4_tilek128):
                 next_k1 = k_iv + tile_k
-                if use_async_copy:
+                if const_expr(use_async_copy):
                     prefetch_a_to_lds(next_k1, lds_a_ping)
                 else:
                     a_tile_ping = prefetch_a_tile(next_k1)
@@ -1176,7 +1164,7 @@ def compile_preshuffle_gemm_a8(
                     accs_in, b_tile_pong_in, lds_a_pong,
                     a0_prefetch=a0pf_in, fp4_scales=fp4_scales_pong_in, fp4_scale_half=0,
                 )
-                if not use_async_copy:
+                if const_expr(not use_async_copy):
                     store_a_tile_to_lds(a_tile_ping, lds_a_ping)
                 hot_loop_scheduler()
                 rocdl.s_waitcnt(num_b_loads)
@@ -1186,7 +1174,7 @@ def compile_preshuffle_gemm_a8(
                 next_k2 = k_iv + (tile_k * 2)
                 _sc_ping = load_fp4_scale_chunk(next_k2) if is_fp4 else None
                 rocdl.sched_barrier(0)
-                if use_async_copy:
+                if const_expr(use_async_copy):
                     prefetch_a_to_lds(next_k2, lds_a_pong)
                 else:
                     a_tile_pong = prefetch_a_tile(next_k2)
@@ -1195,7 +1183,7 @@ def compile_preshuffle_gemm_a8(
                     accs_in, b_tile_ping, lds_a_ping,
                     a0_prefetch=a0_prefetch_ping, fp4_scales=fp4_scales_pong_in, fp4_scale_half=1,
                 )
-                if not use_async_copy:
+                if const_expr(not use_async_copy):
                     store_a_tile_to_lds(a_tile_pong, lds_a_pong)
                 hot_loop_scheduler()
                 rocdl.s_waitcnt(num_b_loads)
@@ -1206,7 +1194,7 @@ def compile_preshuffle_gemm_a8(
                                    a0_prefetch_pong_new, _sc_ping)
 
             next_k1 = k_iv + tile_k
-            if use_async_copy:
+            if const_expr(use_async_copy):
                 prefetch_a_to_lds(next_k1, lds_a_ping)
             else:
                 a_tile = prefetch_a_tile(next_k1)
@@ -1214,7 +1202,7 @@ def compile_preshuffle_gemm_a8(
             b_tile_ping = prefetch_b_tile(next_k1)
             accs_in, _ = compute_tile(accs_in, b_tile_pong_in, lds_a_pong,
                                       a0_prefetch=a0pf_in, fp4_scales=fp4_scales_pong_in)
-            if not use_async_copy:
+            if const_expr(not use_async_copy):
                 store_a_tile_to_lds(a_tile, lds_a_ping)
             hot_loop_scheduler()
             rocdl.s_waitcnt(num_b_loads)
@@ -1222,7 +1210,7 @@ def compile_preshuffle_gemm_a8(
             a0_prefetch_ping = prefetch_a0_pack(lds_a_ping)
 
             next_k2 = k_iv + (tile_k * 2)
-            if use_async_copy:
+            if const_expr(use_async_copy):
                 prefetch_a_to_lds(next_k2, lds_a_pong)
             else:
                 a_tile = prefetch_a_tile(next_k2)
@@ -1230,7 +1218,7 @@ def compile_preshuffle_gemm_a8(
             b_tile_pong_new = prefetch_b_tile(next_k2)
             accs_in, _ = compute_tile(accs_in, b_tile_ping, lds_a_ping,
                                       a0_prefetch=a0_prefetch_ping, fp4_scales=_sc_ping)
-            if not use_async_copy:
+            if const_expr(not use_async_copy):
                 store_a_tile_to_lds(a_tile, lds_a_pong)
             hot_loop_scheduler()
             rocdl.s_waitcnt(num_b_loads)
@@ -1240,13 +1228,13 @@ def compile_preshuffle_gemm_a8(
             return _pack_state(accs_in, _flatten_b_tile(b_tile_pong_new),
                                a0_prefetch_pong_new, _sc_pong)
 
-        if lds_stage == 2:
+        if const_expr(lds_stage == 2):
             def prefetch_a0_pack(lds_buffer):
                 return lds_load_packs_k64(row_a_lds, col_offset_base_bytes, lds_buffer)
 
             k0 = fx.Index(0)
             b_tile0 = prefetch_b_tile(k0)
-            if use_async_copy:
+            if const_expr(use_async_copy):
                 prefetch_a_to_lds(k0, lds_a_pong)
             else:
                 store_a_tile_to_lds(prefetch_a_tile(k0), lds_a_pong)
@@ -1256,8 +1244,8 @@ def compile_preshuffle_gemm_a8(
             fp4_scales0 = load_fp4_scale_chunk(fx.Index(0)) if is_fp4 else None
 
             num_tiles = K // tile_k
-            if _fp4_tilek128:
-                if (num_tiles % 2) == 1:
+            if const_expr(_fp4_tilek128):
+                if const_expr((num_tiles % 2) == 1):
                     c_k_main = K - tile_k
                     init_state = _pack_state(accs, _flatten_b_tile(b_tile0),
                                              a0_prefetch_pong, fp4_scales0)
@@ -1283,7 +1271,7 @@ def compile_preshuffle_gemm_a8(
 
                     last_k = arith.index(K - tile_k)
                     b_tile_ping = prefetch_b_tile(last_k)
-                    if use_async_copy:
+                    if const_expr(use_async_copy):
                         prefetch_a_to_lds(last_k, lds_a_ping)
                     else:
                         a_regs_ping = prefetch_a_tile(last_k)
@@ -1291,7 +1279,7 @@ def compile_preshuffle_gemm_a8(
                         accs, b_tile_pong_ep, lds_a_pong,
                         a0_prefetch=a0pf, fp4_scales=fp4_scales_ep, fp4_scale_half=0,
                     )
-                    if not use_async_copy:
+                    if const_expr(not use_async_copy):
                         store_a_tile_to_lds(a_regs_ping, lds_a_ping)
                     rocdl.s_waitcnt(num_b_loads)
                     gpu.barrier()
@@ -1301,7 +1289,7 @@ def compile_preshuffle_gemm_a8(
                         is_last_tile=not is_fp4, a0_prefetch=a0_prefetch_ping,
                         fp4_scales=fp4_scales_ep, fp4_scale_half=1,
                     )
-            elif (num_tiles % 2) == 1:
+            elif const_expr((num_tiles % 2) == 1):
                 c_k_main = K - tile_k
                 init_state = _pack_state(accs, _flatten_b_tile(b_tile0),
                                          a0_prefetch_pong, fp4_scales0)
@@ -1326,14 +1314,14 @@ def compile_preshuffle_gemm_a8(
 
                 last_k = arith.index(K - tile_k)
                 b_tile_ping = prefetch_b_tile(last_k)
-                if use_async_copy:
+                if const_expr(use_async_copy):
                     prefetch_a_to_lds(last_k, lds_a_ping)
                 else:
                     a_regs_ping = prefetch_a_tile(last_k)
                 _sc_last = load_fp4_scale_chunk(last_k) if is_fp4 else None
                 accs, _ = compute_tile(accs, b_tile_pong_ep, lds_a_pong,
                                        a0_prefetch=a0pf, fp4_scales=fp4_scales_ep)
-                if not use_async_copy:
+                if const_expr(not use_async_copy):
                     store_a_tile_to_lds(a_regs_ping, lds_a_ping)
                 hot_loop_scheduler()
                 rocdl.s_waitcnt(num_b_loads)

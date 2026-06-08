@@ -220,6 +220,11 @@ VOLUME_ARGS=(
     -v /shared-nfs:/shared-nfs
     -v /shared-aig:/shared-aig
 )
+# Only mount /data when it exists on the host, so machines without it don't get
+# an empty auto-created dir (and the mount silently masking a different layout).
+if [ -d /data ]; then
+    VOLUME_ARGS+=(-v /data:/data)
+fi
 EDITABLE_ENV=()
 if [ "$EDITABLE" = true ]; then
     echo "Editable mode: mounting ${REPO_ROOT} -> /workspace"

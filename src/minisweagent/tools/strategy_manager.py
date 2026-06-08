@@ -5,6 +5,7 @@ avoiding manual markdown editing and ensuring consistent formatting.
 """
 
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -32,6 +33,24 @@ class StrategyStatus(Enum):
     def from_string(cls, s: str) -> "StrategyStatus":
         """Create status from string."""
         return cls[s.upper()]
+
+
+# Statuses that represent *accumulated experience* worth carrying across a
+# re-``create`` (e.g. a fresh agent re-initialising the run-wide strategy file
+# at the start of a new evolution step). Failed/skipped strategies are the most
+# valuable — they stop the next agent from re-attempting a known dead end, which
+# matters most on high-baseline kernels where each attempt is expensive.
+# In-progress / not-yet-tried statuses (pending/exploring) belong to the
+# previous agent's abandoned plan and are intentionally dropped.
+_EXPERIENCE_STATUSES: frozenset[StrategyStatus] = frozenset(
+    {
+        StrategyStatus.FAILED,
+        StrategyStatus.SKIPPED,
+        StrategyStatus.SUCCESSFUL,
+        StrategyStatus.PARTIAL,
+        StrategyStatus.COMBINED,
+    }
+)
 
 
 @dataclass
@@ -139,10 +158,59 @@ class StrategyManager:
         self.filepath = Path(filepath)
         self.on_change_callback = on_change_callback
 
-    def create(self, baseline: Baseline, strategies: list[Strategy]) -> None:
-        """Create new strategy list file."""
-        strategy_list = StrategyList(baseline=baseline, strategies=strategies)
+    def create(self, baseline: Baseline, strategies: list[Strategy]) -> int:
+        """Create / re-initialise the strategy list file.
+
+        Returns the number of prior strategies carried over (0 on a fresh
+        create or a forced overwrite).
+
+        By default this **preserves accumulated experience**: when the target
+        file already exists, prior strategies with an experience status
+        (failed / skipped / successful / partial / combined; see
+        ``_EXPERIENCE_STATUSES``) are carried over and appended *after* the new
+        strategies. This keeps the next agent from re-attempting known dead ends
+        across evolution steps (where the run-wide file is intentionally shared)
+        while leaving the new strategies at indices ``1..N`` so index-based
+        ``mark`` / ``update`` calls stay correct.
+
+        Set ``GEAK_STRATEGY_CREATE_OVERWRITE=1`` to restore the old behaviour
+        (a hard overwrite that discards prior strategies).
+        """
+        strategies = list(strategies)
+        overwrite = os.environ.get("GEAK_STRATEGY_CREATE_OVERWRITE", "").strip() == "1"
+
+        carried: list[Strategy] = []
+        notes: list[str] = []
+        if not overwrite and self.filepath.exists():
+            try:
+                old = self.load()
+            except Exception as exc:  # noqa: BLE001 — never let a parse error block create
+                logger.warning("create: could not parse existing strategy file (%s); overwriting", exc)
+                old = None
+            if old is not None:
+                new_names = {s.name.strip().lower() for s in strategies}
+                carried = [
+                    s
+                    for s in old.strategies
+                    if s.status in _EXPERIENCE_STATUSES and s.name.strip().lower() not in new_names
+                ]
+                notes = list(old.notes)
+                # Keep the original baseline if the caller didn't supply metrics
+                # (the baseline is a property of the kernel, stable across steps).
+                if not baseline.metrics and old.baseline and old.baseline.metrics:
+                    baseline = old.baseline
+
+        if carried:
+            logger.info(
+                "create: preserving %d prior strategy/strategies with experience (failed/skipped/etc.) "
+                "across re-create of %s",
+                len(carried),
+                self.filepath,
+            )
+
+        strategy_list = StrategyList(baseline=baseline, strategies=strategies + carried, notes=notes)
         self.save(strategy_list)
+        return len(carried)
 
     def load(self) -> StrategyList:
         """Load strategy list from markdown file."""
@@ -656,8 +724,15 @@ class StrategyManagerTool:
                                     target=parts[3].strip() if len(parts) > 3 else None,
                                 )
                             )
-                manager.create(baseline, strategy_list)
-                return {"output": f"Created strategy list: {self.filepath}", "returncode": 0}
+                carried = manager.create(baseline, strategy_list)
+                msg = f"Created strategy list: {self.filepath}"
+                if carried:
+                    msg += (
+                        f" (preserved {carried} prior strategy/strategies with experience "
+                        "[failed/skipped/successful] from earlier steps — appended after your new "
+                        "ones; check them with `show` to avoid re-trying known dead ends)"
+                    )
+                return {"output": msg, "returncode": 0}
 
             elif command == "show":
                 if not manager.exists():

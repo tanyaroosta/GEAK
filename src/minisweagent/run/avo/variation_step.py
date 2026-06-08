@@ -573,6 +573,11 @@ def _build_agent(repo: Path, step_dir: Path, worker_dir: Path, output_dir: Path,
         # shared with the supervisor. An absolute path makes OptimizationAgent's
         # _get_strategy_file ignore the per-step patch_output_dir. Kept outside the
         # repo worktree so it never leaks into kernel patches.
+        #
+        # Each step's fresh agent re-initialises this file via the strategy
+        # `create` tool; StrategyManager.create() preserves prior experience
+        # (failed/skipped/successful) instead of overwriting, so the dead-end
+        # memory survives the re-create and the next agent doesn't re-try it.
         "strategy_file_path": str((output_dir / ".optimization_strategies.md").resolve()),
     }
 

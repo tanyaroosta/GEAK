@@ -479,9 +479,11 @@ _COMPUTE_OPS_RE = re.compile(
 )
 
 # Tensor-method forms of compute ops, e.g. x.sqrt(), (var+eps).rsqrt().
-# Excludes FlyDSL-native prefixes (fx.math.*, arith.*).
+# Excludes FlyDSL-native prefixes (fx.math.*, arith.*) and Python host-scalar
+# math (math.sqrt(dim) etc., as in attention `scale = 1/math.sqrt(D)`), which
+# are scaffolding on shapes -- not tensor compute fallbacks.
 _TENSOR_METHOD_OPS_RE = re.compile(
-    r"(?<!fx\.math)(?<!arith)"
+    r"(?<!fx\.math)(?<!arith)(?<!math)"
     r"\.(?:sqrt|rsqrt|exp|log|abs|tanh|sigmoid|pow|sum|mean|var|std|"
     r"softmax|clamp|norm|cumsum)\s*\("
 )

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,10 @@ from minisweagent.run.avo.lineage_store import LineageStore
 from minisweagent.run.avo.stagnation import StagnationSignal
 
 logger = logging.getLogger(__name__)
+
+#: Warn at most once per process when the supervisor system prompt is missing
+#: (the check runs every supervisor cycle; repeating the full path list is noise).
+_PROMPT_MISSING_WARNED = False
 
 # Deterministic fallback rotation — generic, language-agnostic optimization
 # directions used when the LLM supervisor is unavailable or unparseable.
@@ -188,39 +193,145 @@ def _run_llm_supervisor(bundle: str, model: Any) -> dict | None:
     ]
     try:
         response = model.query(messages)
-        content = response.get("content", "") if isinstance(response, dict) else str(response)
+        if isinstance(response, dict):
+            # Some "thinking" models (e.g. claude opus with extended thinking)
+            # may emit the JSON inside the thinking block and leave the visible
+            # text content empty — fall back to thinking so the directive isn't
+            # lost. Tool-call payloads (rare here, no tools are passed) are a
+            # last resort.
+            content = response.get("content") or response.get("thinking") or ""
+            if not content and response.get("tools"):
+                content = json.dumps(response.get("tools"), default=str)
+        else:
+            content = str(response)
     except Exception as exc:  # noqa: BLE001 — never let supervisor errors stop the loop
         logger.warning("supervisor: model.query failed: %s", exc)
         return None
-    return _parse_directive(content)
+    directive = _parse_directive(content)
+    if directive is None:
+        # Distinguish "model returned unparseable text" from "prompt missing" /
+        # "query failed" so the operator can tell why the LLM path was skipped.
+        logger.warning(
+            "supervisor: could not parse a JSON directive from the LLM response "
+            "(content length=%d, head=%r).",
+            len(content or ""),
+            (content or "")[:200],
+        )
+    return directive
+
+
+def _candidate_subagents_dirs() -> list[Path]:
+    """Candidate ``subagents/`` roots, env-first.
+
+    Non-editable pip installs don't ship ``subagents/`` (it lives at the repo
+    root, outside the package), so ``get_repo_root()`` alone resolves to a
+    site-packages path that lacks it — leaving the supervisor system prompt
+    unfindable and the LLM supervisor permanently disabled. Honour the same
+    overrides the v3 SubagentRegistry uses.
+    """
+    cands: list[Path] = []
+    env_sub = os.environ.get("GEAK_SUBAGENTS_ROOT")
+    if env_sub:
+        # GEAK_SUBAGENTS_ROOT points at ``subagents/preprocess``; the supervisor
+        # prompt lives one level up under ``subagents/``.
+        cands.append(Path(env_sub).parent)
+        cands.append(Path(env_sub))
+    geak_root = os.environ.get("GEAK_ROOT")
+    if geak_root:
+        cands.append(Path(geak_root) / "subagents")
+    try:
+        cands.append(get_repo_root() / "subagents")
+    except Exception:  # noqa: BLE001 — repo-root resolution is best-effort
+        pass
+    cands.append(Path("/workspace/subagents"))
+    # De-dup while preserving order.
+    seen: set[str] = set()
+    uniq: list[Path] = []
+    for c in cands:
+        key = str(c)
+        if key not in seen:
+            seen.add(key)
+            uniq.append(c)
+    return uniq
 
 
 def _load_supervisor_system_prompt() -> str | None:
-    path = get_repo_root() / "subagents" / "avo-supervisor" / "SYSTEM_PROMPT.md"
-    if not path.exists():
-        return None
-    try:
-        return path.read_text(encoding="utf-8")
-    except OSError:
-        return None
+    global _PROMPT_MISSING_WARNED
+    tried: list[str] = []
+    for sub in _candidate_subagents_dirs():
+        path = sub / "avo-supervisor" / "SYSTEM_PROMPT.md"
+        tried.append(str(path))
+        if path.exists():
+            try:
+                return path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+    if not _PROMPT_MISSING_WARNED:
+        _PROMPT_MISSING_WARNED = True
+        logger.warning(
+            "supervisor: avo-supervisor/SYSTEM_PROMPT.md not found — the LLM supervisor is "
+            "DISABLED and AVO will fall back to the generic taxonomy every cycle. Set "
+            "GEAK_SUBAGENTS_ROOT (…/subagents/preprocess) or GEAK_ROOT (repo root), or install "
+            "editable (`pip install -e .`) so subagents/ is reachable. Tried: %s",
+            ", ".join(tried),
+        )
+    return None
+
+
+#: Keys that identify a real supervisor directive (vs an incidental ``{...}``
+#: that appears in the model's prose/thinking echo).
+_DIRECTIVE_KEYS = ("new_strategies", "diagnosis", "mark_failed", "backtrack_to_id")
+
+
+def _iter_balanced_json(text: str):
+    """Yield every top-level balanced ``{...}`` substring in ``text``.
+
+    More robust than a single greedy ``\\{.*\\}`` (which over-captures when the
+    response wraps JSON in prose or emits multiple objects) and than a lazy
+    ``\\{.*?\\}`` (which under-captures nested objects).
+    """
+    depth = 0
+    start = -1
+    for i, ch in enumerate(text):
+        if ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+            if depth == 0 and start != -1:
+                yield text[start : i + 1]
+                start = -1
 
 
 def _parse_directive(content: str) -> dict | None:
-    """Extract a JSON directive from an LLM response (tolerant of code fences)."""
+    """Extract a JSON directive from an LLM response.
+
+    Tolerant of: ```json fences, prose/thinking text wrapped around the JSON,
+    multiple objects, and nested braces. Among all parseable objects we prefer
+    one that looks like a directive (has a known key), else the largest — so an
+    incidental ``{}`` in the prose doesn't win over the real payload.
+    """
     if not content:
         return None
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.DOTALL)
-    raw = fenced.group(1) if fenced else None
-    if raw is None:
-        brace = re.search(r"\{.*\}", content, re.DOTALL)
-        raw = brace.group(0) if brace else None
-    if raw is None:
+
+    candidates: list[str] = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.DOTALL)
+    candidates.extend(_iter_balanced_json(content))
+
+    parsed: list[dict] = []
+    for raw in candidates:
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            parsed.append(obj)
+    if not parsed:
         return None
-    try:
-        directive = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    return directive if isinstance(directive, dict) else None
+
+    directive_shaped = [d for d in parsed if any(k in d for k in _DIRECTIVE_KEYS)]
+    pool = directive_shaped or parsed
+    return max(pool, key=lambda d: len(json.dumps(d, default=str)))
 
 
 # ---------------------------------------------------------------------------

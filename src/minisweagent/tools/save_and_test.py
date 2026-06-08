@@ -517,6 +517,16 @@ class SaveAndTestTool:
                     continue
                 test_env[str(key)] = str(value)
         test_env["PYTHONUNBUFFERED"] = "1"
+        # COMMANDMENT-derived test wrappers run under ``set -u`` and dereference
+        # ``${GEAK_REPO_ROOT}``. If a caller forgot to set it (e.g. AVO variation
+        # steps historically only set GEAK_WORK_DIR), every test would abort with
+        # "GEAK_REPO_ROOT: unbound variable" — failing the baseline and every
+        # patch identically, so no candidate is ever scored valid. Default it to
+        # GEAK_WORK_DIR (the worktree is a complete checkout) so the wrapper never
+        # dies on an unset var.
+        if not test_env.get("GEAK_REPO_ROOT"):
+            fallback_root = test_env.get("GEAK_WORK_DIR") or os.getcwd()
+            test_env["GEAK_REPO_ROOT"] = str(fallback_root)
         return test_env
 
     @staticmethod

@@ -552,6 +552,12 @@ def run_avo(
             "Use --no-profiling (or avo.use_profiling=false) for faster test runs.[/yellow]"
         )
 
+    # Abort if the test harness/env is broken so badly that EVERY patch (incl.
+    # the baseline) fails to produce a benchmark result — no step could ever
+    # commit, so spinning until the budget elapses just wastes time/cost.
+    max_infra_failures = int(avo_cfg.get("max_consecutive_infra_failures", 2))
+    consecutive_infra_failures = 0
+
     step_idx = 0
     pending_nudge: str | None = None
     try:
@@ -597,6 +603,44 @@ def run_avo(
             pending_nudge = None
 
             lineage.record_attempts(result)
+
+            # Infra-failure guard: if the step's selection flagged that every
+            # patch test failed (broken harness/env, not "no improvement"),
+            # surface it loudly and abort after a few consecutive occurrences —
+            # continuing cannot produce a commit until the harness is fixed.
+            infra_reason = _peek_infra_failure(output_dir, step_idx)
+            if infra_reason is not None:
+                consecutive_infra_failures += 1
+                console.print(
+                    f"[bold red]AVO step {step_idx}: INFRA FAILURE[/bold red] — every patch test "
+                    f"(incl. baseline) produced no benchmark result ({infra_reason}); no candidate "
+                    f"could be measured ({consecutive_infra_failures}/{max_infra_failures} consecutive)."
+                )
+                logger.error(
+                    "AVO step %d INFRA FAILURE (%s): the test harness/env is broken — all patches "
+                    "produced zero benchmark results, so nothing can commit. %d/%d consecutive.",
+                    step_idx,
+                    infra_reason,
+                    consecutive_infra_failures,
+                    max_infra_failures,
+                )
+                if max_infra_failures > 0 and consecutive_infra_failures >= max_infra_failures:
+                    console.print(
+                        "[bold red]Aborting AVO:[/bold red] persistent infra failure — the test harness "
+                        "cannot run, so no step can ever commit. Fix the harness/env (e.g. ensure "
+                        "GEAK_REPO_ROOT is exported for the test wrapper) and resume."
+                    )
+                    logger.error(
+                        "AVO: aborting after %d consecutive infra failures (%s); no commit is possible "
+                        "until the harness/env is fixed.",
+                        consecutive_infra_failures,
+                        infra_reason,
+                    )
+                    write_evolution_entry(output_dir, result, False)
+                    break
+            else:
+                consecutive_infra_failures = 0
+
             _verify_dt = 0.0
             if verify_each_step:
                 _verify_t0 = time.monotonic()
@@ -881,6 +925,30 @@ def _peek_candidate(output_dir: Path, step_index: int) -> tuple[float | None, Pa
             best_sp = sp
             best_patch = Path(pf) if pf else None
     return best_sp, best_patch
+
+
+def _peek_infra_failure(output_dir: Path, step_index: int) -> str | None:
+    """Return an infra-failure reason if the step's selection flagged one.
+
+    ``rewrite_best_results`` sets ``infra_failure`` in ``best_results.json`` when
+    *every* patch test (incl. the baseline) produced zero benchmark results — a
+    broken harness/env (e.g. ``GEAK_REPO_ROOT: unbound variable``) rather than a
+    genuine "no improvement". The controller uses this to abort instead of
+    burning the whole budget on a contract that can never commit.
+    """
+    import json as _json
+
+    results_dir = output_dir / "results" / f"round_{step_index}"
+    if not results_dir.is_dir():
+        return None
+    for br in results_dir.glob("*/best_results.json"):
+        try:
+            data = _json.loads(br.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if data.get("infra_failure"):
+            return str(data.get("infra_failure_reason") or "unknown")
+    return None
 
 
 def _patch_fingerprint(patch_file: Path | None) -> str | None:

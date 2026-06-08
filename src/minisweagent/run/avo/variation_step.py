@@ -551,6 +551,15 @@ def _build_agent(repo: Path, step_dir: Path, worker_dir: Path, output_dir: Path,
     # COMMANDMENT-derived scripts resolves to the isolated ephemeral worktree,
     # not the commandment-baked fallback path (covers resume w/ stale COMMANDMENT).
     agent_env["GEAK_WORK_DIR"] = str(repo)
+    # COMMANDMENT/run_harness commands also reference ``${GEAK_REPO_ROOT}`` and
+    # GEAK's build_eval_env always sets it. AVO previously set only GEAK_WORK_DIR,
+    # so the ``set -euo pipefail`` test wrapper aborted with
+    # "GEAK_REPO_ROOT: unbound variable" on EVERY patch (incl. the baseline) →
+    # save_and_test produced zero metric points → the selector scored all
+    # candidates invalid → speedup fell back to 1.0 → nothing ever committed
+    # (even when a step found a real win). The ephemeral worktree is a complete
+    # checkout, so point GEAK_REPO_ROOT at it too.
+    agent_env["GEAK_REPO_ROOT"] = str(repo)
 
     env_kwargs: dict[str, Any] = {
         "cwd": str(repo),

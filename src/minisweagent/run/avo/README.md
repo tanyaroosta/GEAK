@@ -166,6 +166,7 @@ avo:
   min_commits_before_stop: 5     # budget-remaining runs should not stop empty-handed
   use_rag: true                  # RAG tools (query/optimize) per step; false disables them
   use_profiling: true            # profiling (profile_kernel tool + per-step verification PROFILE); false skips both
+  max_consecutive_infra_failures: 2  # abort if N steps in a row hit a broken test harness/env (0 disables the guard)
   stagnation:
     steps_without_commit: 80
     consecutive_no_improvement: 8
@@ -434,6 +435,7 @@ design (conflicts with the per-step worktree reset).
 | `COMMANDMENT PREFLIGHT failed (rc=None) ... timed out after 600 seconds` | Heavy first-compile kernel. Raise `GEAK_PREFLIGHT_TIMEOUT` (see *Timeouts for slow kernels*), or `GEAK_SKIP_COMMANDMENT_PREFLIGHT=1` to bypass. |
 | `baseline_metrics.json` empty (`median_ms: null`) → no commits | Baseline correctness gate / benchmark timed out or failed. Raise `GEAK_BENCH_TIMEOUT`; if it's a real correctness failure, fix the baseline kernel/harness (or `GEAK_SKIP_CORRECTNESS_GATE=1`). |
 | No commits after many steps | Check `attempts.jsonl` — correctness failures or unverified benchmarks never commit. Confirm the harness emits a parseable speedup, and that the baseline has a valid `median_ms`. |
+| `INFRA FAILURE` logged / run aborts | Every patch test (incl. the baseline) produced zero benchmark results — a broken test harness/env, not "no improvement" (e.g. the test wrapper hit `GEAK_REPO_ROOT: unbound variable`). Fix the harness/env, then resume. The guard trips after `avo.max_consecutive_infra_failures` (default 2; set 0 to disable). |
 | Supervisor never re-plans | Lower the `avo.stagnation` thresholds in a `--config` override. |
 
 ---

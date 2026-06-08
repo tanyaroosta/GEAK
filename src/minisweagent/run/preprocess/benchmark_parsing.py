@@ -467,12 +467,64 @@ def compute_best_patch(patch_dir: Path) -> dict[str, Any] | None:
     }
 
 
+#: Common harness/env failure signatures. When a patch test log contains one of
+#: these AND produced no parseable benchmark result, the *harness* (not the
+#: kernel) is broken — e.g. the ``GEAK_REPO_ROOT: unbound variable`` regression
+#: where every ``_geak_test_cmd_*.sh`` aborted on ``set -u``.
+_INFRA_FAILURE_MARKERS: tuple[str, ...] = (
+    "unbound variable",
+    "command not found",
+    "No such file or directory",
+    "ModuleNotFoundError",
+    "ImportError",
+    "Traceback (most recent call last)",
+    "Permission denied",
+)
+
+
+def _detect_infra_failure(patch_dir: Path) -> str | None:
+    """Return an infra-failure reason when NO patch test produced a result.
+
+    Distinguishes a broken test harness/env (every ``patch_*_test.txt`` —
+    including the baseline ``patch_0`` — failed identically with zero metric
+    points) from a genuine "no candidate improved" outcome. The former must be
+    surfaced loudly: otherwise the speedup is silently clamped to 1.0, nothing
+    commits, and the run burns steps on a contract that can never succeed
+    (e.g. the ``GEAK_REPO_ROOT: unbound variable`` wrapper bug).
+
+    Returns ``None`` when at least one test produced a parseable latency (so a
+    real comparison is possible), else a short reason string.
+    """
+    test_files = sorted(patch_dir.glob("patch_*_test.txt"))
+    if not test_files:
+        return None
+    blobs: list[str] = []
+    for tf in test_files:
+        try:
+            txt = tf.read_text(errors="ignore")
+        except OSError:
+            continue
+        if extract_latency_ms(txt) is not None:
+            return None  # at least one valid result → not an infra-wide failure
+        blobs.append(txt)
+    joined = "\n".join(blobs)
+    for marker in _INFRA_FAILURE_MARKERS:
+        if marker in joined:
+            return marker
+    return "no parseable benchmark result in any patch test log"
+
+
 def rewrite_best_results(patch_dir: Path) -> dict[str, Any] | None:
     """Overwrite ``best_results.json`` with deterministic selection if possible.
 
     Uses the canonical baseline from benchmark_baseline.txt.  If no patch
     genuinely improves on the true baseline, clamps any LLM-reported
     speedup to 1.0x to prevent false positives.
+
+    When *every* patch test (incl. the baseline) failed to produce a result —
+    a broken harness/env rather than "no improvement" — annotates the result
+    with ``infra_failure`` and logs an error so the failure is not silently
+    hidden behind a 1.0x clamp.
     """
     det = compute_best_patch(patch_dir)
     existing_path = patch_dir / "best_results.json"
@@ -489,6 +541,30 @@ def rewrite_best_results(patch_dir: Path) -> dict[str, Any] | None:
         )
         return det
 
+    # Infra-failure guard: no patch beat the baseline AND no test produced any
+    # result. If the baseline itself is valid, the harness/env is broken, not the
+    # kernels — surface it loudly instead of silently clamping to 1.0.
+    infra_reason = _detect_infra_failure(patch_dir)
+    if infra_reason is not None and original_bl is not None:
+        logger.error(
+            "INFRA FAILURE in %s: every patch test (incl. the baseline) produced ZERO benchmark "
+            "results (reason: %r), yet the canonical baseline is valid (%.4fms). The test "
+            "harness/env is broken — NOT 'no improvement'. Fix it before trusting the no-commit "
+            "outcome (e.g. ensure GEAK_REPO_ROOT is exported for the test wrapper).",
+            patch_dir.name,
+            infra_reason,
+            original_bl,
+        )
+
+    def _annotate_infra(payload: dict[str, Any]) -> dict[str, Any]:
+        if infra_reason is not None and original_bl is not None:
+            payload["infra_failure"] = True
+            payload["infra_failure_reason"] = infra_reason
+            payload["llm_selection_analysis"] = (
+                payload.get("llm_selection_analysis") or ""
+            ) + f" [INFRA FAILURE: all patch tests failed ({infra_reason}); not a kernel result]"
+        return payload
+
     if existing_path.exists():
         try:
             existing = json.loads(existing_path.read_text())
@@ -499,6 +575,7 @@ def rewrite_best_results(patch_dir: Path) -> dict[str, Any] | None:
                 existing["llm_selection_analysis"] = (
                     existing.get("llm_selection_analysis") or ""
                 ) + " [Overridden: patch is empty (0 bytes), speedup clamped to 1.0]"
+                existing = _annotate_infra(existing)
                 existing_path.write_text(json.dumps(existing, indent=2))
                 return existing
 
@@ -509,11 +586,30 @@ def rewrite_best_results(patch_dir: Path) -> dict[str, Any] | None:
                 existing["llm_selection_analysis"] = (
                     existing.get("llm_selection_analysis") or ""
                 ) + f" [Clamped: no patch beat true baseline {original_bl:.4f}ms]"
+                existing = _annotate_infra(existing)
                 existing_path.write_text(json.dumps(existing, indent=2))
                 return existing
 
             return existing
         except (json.JSONDecodeError, ValueError):
             pass
+
+    # No existing best_results.json. If we detected an infra-wide failure, still
+    # write a minimal record so the failure is visible to downstream tooling
+    # (reports, commit gate) rather than vanishing as a silent None.
+    if infra_reason is not None and original_bl is not None:
+        payload = _annotate_infra(
+            {
+                "best_patch_id": None,
+                "best_patch_speedup": 1.0,
+                "best_patch_file": None,
+                "best_patch_test_output": None,
+                "baseline_latency_ms": original_bl,
+                "baseline_source": "benchmark_baseline.txt",
+                "llm_selection_analysis": "",
+            }
+        )
+        existing_path.write_text(json.dumps(payload, indent=2))
+        return payload
 
     return None

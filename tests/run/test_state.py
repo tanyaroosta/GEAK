@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import sys
 import time
@@ -199,6 +200,28 @@ def test_soft_stop_warn_and_skip_profiling_when_harness_benchmark(tmp_path):
     assert state.hard_fail is False
     assert state.skip_profiling is True
     assert state.in_borrow_mode is True
+
+
+def test_soft_stop_banner_reports_opt_minimum_when_total_known(tmp_path, caplog, monkeypatch):
+    # The 'minisweagent' logger sets propagate=False, so let records reach
+    # caplog's root handler for this assertion.
+    monkeypatch.setattr(logging.getLogger("minisweagent"), "propagate", True)
+    state = PreprocessState(output_dir=tmp_path)
+    state.current_stage = PreprocessStage.HARNESS_BENCHMARK
+    with caplog.at_level(logging.WARNING, logger="minisweagent.run.state"):
+        preprocess_soft_stop_handler(state, soft_cap_s=900, hard_cap_s=3600, total_s=7200)
+    # opt minimum = total - hard_cap = 7200 - 3600 = 3600s (no "(unknown)").
+    assert "opt minimum = 3600s" in caplog.text
+    assert "(unknown)" not in caplog.text
+
+
+def test_soft_stop_banner_opt_minimum_unknown_without_total(tmp_path, caplog, monkeypatch):
+    monkeypatch.setattr(logging.getLogger("minisweagent"), "propagate", True)
+    state = PreprocessState(output_dir=tmp_path)
+    state.current_stage = PreprocessStage.HARNESS_BENCHMARK
+    with caplog.at_level(logging.WARNING, logger="minisweagent.run.state"):
+        preprocess_soft_stop_handler(state, soft_cap_s=900, hard_cap_s=1800)
+    assert "opt minimum = (unknown)" in caplog.text
 
 
 def test_soft_stop_skip_profiling_when_kernel_profile(tmp_path, monkeypatch):

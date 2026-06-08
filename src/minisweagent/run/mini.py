@@ -661,6 +661,7 @@ def main(
                 state,
                 soft_cap_s=budget.spec.preprocess_soft_cap_s,
                 hard_cap_s=budget.spec.preprocess_hard_cap_s,
+                total_s=budget.spec.total_s,
                 console=console,
             ),
             on_hard=lambda: preprocess_hard_stop_handler(

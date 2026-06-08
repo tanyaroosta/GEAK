@@ -96,6 +96,14 @@ def _default_root() -> Path:
     env_root = os.environ.get("GEAK_SUBAGENTS_ROOT")
     if env_root:
         return Path(env_root)
+    # GEAK_ROOT is the repo-root env the rest of the codebase already honours
+    # (see minisweagent.get_repo_root). Non-editable pip installs don't ship
+    # ``subagents/`` (it lives at the repo root, outside the package), so this
+    # lets a deployment point at the checkout without the dedicated
+    # GEAK_SUBAGENTS_ROOT override.
+    geak_root = os.environ.get("GEAK_ROOT")
+    if geak_root and (Path(geak_root) / "subagents" / "preprocess").is_dir():
+        return Path(geak_root) / "subagents" / "preprocess"
     here = Path(__file__).resolve()
     for candidate in here.parents:
         if (candidate / "pyproject.toml").exists() and (candidate / "subagents").is_dir():

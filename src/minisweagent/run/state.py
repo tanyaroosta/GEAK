@@ -354,6 +354,7 @@ def preprocess_soft_stop_handler(
     *,
     soft_cap_s: float,
     hard_cap_s: float,
+    total_s: float | None = None,
     console=None,
 ) -> None:
     """Apply the stage-aware soft-stop policy when the preprocess soft cap fires.
@@ -369,7 +370,9 @@ def preprocess_soft_stop_handler(
     """
     state.in_borrow_mode = True
     borrow_max_s = hard_cap_s - soft_cap_s
-    new_opt_min = "(unknown)"  # caller can compute total - hard_cap if it cares to print
+    # Optimization budget shrinks to total - hard_cap if preprocess overruns all
+    # the way to its hard cap. Show the actual number when ``total_s`` is known.
+    new_opt_min = f"{max(0.0, total_s - hard_cap_s):.0f}s" if total_s is not None else "(unknown)"
 
     stage = state.current_stage
     has_baseline = state.has_baseline_file()

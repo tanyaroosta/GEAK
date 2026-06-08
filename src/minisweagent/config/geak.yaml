@@ -37,13 +37,13 @@ run:
   budgets:
     quick:
       total_s: 3600              # 1 hour total wall-clock
-      preprocess_soft_cap_s: 900 # 15 min target; can borrow up to hard cap
+      preprocess_soft_cap_s: 9000 # 15 min target; can borrow up to hard cap
       preprocess_hard_cap_fraction: 0.5  # -> 1800 s ceiling
       finalize_grace_s: 300      # 5 min reserved at end of opt for clean finalize
       kill_buffer_s: 360         # forced os._exit() this long after opt_deadline
     full:
       total_s: 10800             # 3 hours total wall-clock
-      preprocess_soft_cap_s: 2400   # 40 min target (was 900); heavy HIP/Triton compile needs longer
+      preprocess_soft_cap_s: 24000   # 40 min target (was 900); heavy HIP/Triton compile needs longer
       preprocess_hard_cap_fraction: 0.5  # -> 5400 s ceiling
       finalize_grace_s: 300
       kill_buffer_s: 360

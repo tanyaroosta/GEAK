@@ -9,13 +9,13 @@ run:
   budgets:
     full:
       total_s: 604800            # 7 days — AVO is a long-horizon run
-      preprocess_soft_cap_s: 1800
-      preprocess_hard_cap_fraction: 0.1
+      preprocess_soft_cap_s: 18000
+      preprocess_hard_cap_fraction: 0.5
       finalize_grace_s: 600
       kill_buffer_s: 360
     quick:
       total_s: 7200              # 2 hours — smoke / debugging
-      preprocess_soft_cap_s: 1800   # 30 min target for preprocess (HIP compile/harness can be slow)
+      preprocess_soft_cap_s: 18000   # 30 min target for preprocess (HIP compile/harness can be slow)
       preprocess_hard_cap_fraction: 0.5  # -> 3600 s (1 h) hard ceiling for preprocess
       finalize_grace_s: 300
       kill_buffer_s: 360

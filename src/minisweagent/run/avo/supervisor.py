@@ -239,6 +239,17 @@ def _candidate_subagents_dirs() -> list[Path]:
     geak_root = os.environ.get("GEAK_ROOT")
     if geak_root:
         cands.append(Path(geak_root) / "subagents")
+    # Package-relative walk (mirrors the v3 SubagentRegistry): from this file up
+    # to a checkout root that has BOTH pyproject.toml and subagents/. This is the
+    # reliable path for an editable install, and crucially it runs BEFORE
+    # get_repo_root() — which returns ``/workspace`` whenever
+    # ``/workspace/pyproject.toml`` exists (Docker convention), even when the
+    # actual editable source tree (and its subagents/) lives elsewhere.
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "pyproject.toml").exists() and (parent / "subagents").is_dir():
+            cands.append(parent / "subagents")
+            break
     try:
         cands.append(get_repo_root() / "subagents")
     except Exception:  # noqa: BLE001 — repo-root resolution is best-effort

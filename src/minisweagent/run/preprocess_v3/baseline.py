@@ -186,6 +186,14 @@ def _build_env(
     if work_dir is not None:
         existing = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{work_dir}:{existing}" if existing else str(work_dir)
+        # Pin GEAK_WORK_DIR/GEAK_REPO_ROOT to the actual target dir so sanitized
+        # COMMANDMENT scripts (which resolve ``${GEAK_WORK_DIR:-${GEAK_REPO_ROOT:-…}}``
+        # and ``cd`` into it) use THIS run's repo — overriding any stale value a
+        # caller's shell may have exported (a leftover pointing at a deleted prior
+        # run's avo_repo causes an instant ``cd: No such file or directory`` and a
+        # bogus correctness-gate failure).
+        env["GEAK_WORK_DIR"] = str(work_dir)
+        env["GEAK_REPO_ROOT"] = str(work_dir)
     env["HIP_VISIBLE_DEVICES"] = str(gpu_id)
     env["PYTHONUNBUFFERED"] = "1"
     if extra:
@@ -362,13 +370,22 @@ def collect_baseline_metrics(
             flag="--correctness",
         )
         if gate["returncode"] != 0:
+            # Surface the failure output: a near-instant gate failure (tiny
+            # duration) is almost never a "broken kernel" — it's the harness
+            # crashing at startup (import/linker/env error, e.g. a profiler
+            # LD_PRELOAD/HSA_TOOLS_LIB leaking into the plain run). Without the
+            # stderr tail this is undebuggable.
+            _gate_err = (gate.get("stderr") or "").strip() or (gate.get("stdout") or "").strip()
+            _gate_err_tail = _gate_err[-1500:] if _gate_err else "(no output captured)"
             logger.warning(
                 "collect_baseline_metrics: correctness gate FAILED for %s "
                 "(rc=%s, duration=%ss); skipping baseline benchmark to save time on a "
-                "broken kernel. Set GEAK_SKIP_CORRECTNESS_GATE=1 to bypass.",
+                "broken kernel. Set GEAK_SKIP_CORRECTNESS_GATE=1 to bypass.\n"
+                "--- gate output tail ---\n%s\n------------------------",
                 harness_path,
                 gate["returncode"],
                 gate["duration_s"],
+                _gate_err_tail,
             )
             return BaselineMetrics(
                 harness_path=harness_path.resolve(),

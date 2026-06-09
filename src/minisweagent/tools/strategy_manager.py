@@ -566,10 +566,15 @@ def create(
             if len(parts) < 2:
                 typer.echo(f"Warning: Invalid strategy format '{s}', skipping", err=True)
                 continue
+            name = parts[0].strip()
+            description = parts[1].strip()
+            if not name and not description:
+                typer.echo(f"Warning: empty strategy '{s}', skipping", err=True)
+                continue
             strategy = Strategy(
-                name=parts[0].strip(),
+                name=name,
                 status=StrategyStatus.PENDING,
-                description=parts[1].strip(),
+                description=description,
                 expected=parts[2].strip() if len(parts) > 2 else None,
                 target=parts[3].strip() if len(parts) > 3 else None,
             )
@@ -740,16 +745,24 @@ class StrategyManagerTool:
                 if strategies:
                     for s in strategies:
                         parts = s.split("|")
-                        if len(parts) >= 2:
-                            strategy_list.append(
-                                Strategy(
-                                    name=parts[0].strip(),
-                                    status=StrategyStatus.PENDING,
-                                    description=parts[1].strip(),
-                                    expected=parts[2].strip() if len(parts) > 2 else None,
-                                    target=parts[3].strip() if len(parts) > 3 else None,
-                                )
+                        if len(parts) < 2:
+                            continue
+                        name = parts[0].strip()
+                        description = parts[1].strip()
+                        # Skip empty specs (e.g. "" or "|") — they render as
+                        # nameless "## Strategy N:" / "[pending]" junk lines and
+                        # carry no information.
+                        if not name and not description:
+                            continue
+                        strategy_list.append(
+                            Strategy(
+                                name=name,
+                                status=StrategyStatus.PENDING,
+                                description=description,
+                                expected=parts[2].strip() if len(parts) > 2 else None,
+                                target=parts[3].strip() if len(parts) > 3 else None,
                             )
+                        )
                 carried = manager.create(baseline, strategy_list)
                 msg = f"Created strategy list: {self.filepath}"
                 if carried:

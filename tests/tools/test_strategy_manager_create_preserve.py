@@ -157,3 +157,21 @@ def test_tool_create_drops_empty_metric_key(tmp_path):
     loaded = StrategyManager(str(path)).load()
     assert loaded.baseline.metrics == {"latency_ms": "1.46"}
     assert "- :" not in path.read_text()
+
+
+def test_tool_create_skips_empty_strategies(tmp_path):
+    path = tmp_path / ".optimization_strategies.md"
+    tool = StrategyManagerTool(str(path))
+    # "" and "|" are empty specs (no name, no description) → must be skipped,
+    # not written as nameless "## Strategy N:" / "[pending]" junk.
+    out = tool(
+        command="create",
+        baseline_metrics=["latency_ms: 1.46"],
+        strategies=["", "|", "Real strat|does something"],
+    )
+    assert out["returncode"] == 0
+    loaded = StrategyManager(str(path)).load()
+    assert [s.name for s in loaded.strategies] == ["Real strat"]
+    text = path.read_text()
+    assert "## Strategy 1: Real strat" in text
+    assert "## Strategy 2:" not in text  # no nameless junk strategy

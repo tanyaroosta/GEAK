@@ -75,6 +75,9 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 model = m.Model(*m.get_init_inputs()).to(dev).eval()
 inputs = [x.to(dev) if torch.is_tensor(x) else x for x in m.get_inputs()]
+fdt = next((x.dtype for x in inputs if torch.is_tensor(x) and x.is_floating_point()), None)
+if fdt is not None:
+    model = model.to(fdt)
 with torch.no_grad():
     out = model(*inputs)
 print(f"forward OK on {dev}: out shape={tuple(out.shape)} dtype={out.dtype}")

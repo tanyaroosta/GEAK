@@ -136,7 +136,7 @@ rope_theta = 1000000.0
 
 
 def get_inputs():
-    return [torch.randn(batch_size, seq_len, hidden_size)]
+    return [torch.randn(batch_size, seq_len, hidden_size, dtype=torch.bfloat16)]
 
 
 def get_init_inputs():

@@ -1110,14 +1110,18 @@ def run_reference():
 
     inputs = get_inputs()
     input_dtype = inputs[0].dtype if isinstance(inputs[0], torch.Tensor) else torch.float32
-    if input_dtype == torch.float16:
-        inputs = [x.cuda() if isinstance(x, torch.Tensor) else x for x in inputs]
-    else:
-        model = model.half()
-        inputs = [x.cuda().half() if isinstance(x, torch.Tensor) else x for x in inputs]
+    # Auto-detect benchmark precision from what the reference declares: honor a
+    # 16-bit float dtype (fp16 or bf16) as-is; otherwise default to fp16.
+    bench_dtype = input_dtype if input_dtype in (torch.float16, torch.bfloat16) else torch.float16
+    model = model.to(bench_dtype)
+    inputs = [
+        (x.cuda().to(bench_dtype) if (isinstance(x, torch.Tensor) and x.is_floating_point())
+         else (x.cuda() if isinstance(x, torch.Tensor) else x))
+        for x in inputs
+    ]
 
     run_fn, _ref_mode = _make_reference_callable(model, inputs)
-    print(f"Reference mode: {{_ref_mode}}")
+    print(f"Reference mode: {{_ref_mode}} | dtype: {{bench_dtype}}")
     ref_output, latency_ms = _bench_median_ms(run_fn)
 
     return model, inputs, ref_output, latency_ms
@@ -1134,7 +1138,12 @@ def run_candidate(candidate_path: str, ref_inputs):
 
     init_inputs = get_init_inputs() if get_init_inputs else []
     torch.manual_seed(42)
-    model = model_cls(*init_inputs).cuda().half()
+    # Match the candidate to the reference benchmark dtype (fp16 or bf16).
+    cand_dtype = next(
+        (x.dtype for x in ref_inputs if isinstance(x, torch.Tensor) and x.is_floating_point()),
+        torch.float16,
+    )
+    model = model_cls(*init_inputs).cuda().to(cand_dtype)
 
     inputs = ref_inputs
 

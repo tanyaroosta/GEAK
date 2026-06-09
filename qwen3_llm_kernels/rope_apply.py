@@ -31,9 +31,9 @@ head_dim = 128
 
 def get_inputs():
     return [
-        torch.randn(batch_size, num_heads, seq_len, head_dim),
-        torch.randn(batch_size, seq_len, head_dim),
-        torch.randn(batch_size, seq_len, head_dim),
+        torch.randn(batch_size, num_heads, seq_len, head_dim, dtype=torch.bfloat16),
+        torch.randn(batch_size, seq_len, head_dim, dtype=torch.bfloat16),
+        torch.randn(batch_size, seq_len, head_dim, dtype=torch.bfloat16),
     ]
 
 

@@ -12,6 +12,12 @@ SBATCH_FILE="run-qwen3-5x.sbatch"
 LABEL="${GEAK_LABEL:-qwen3-validation}"
 MODEL="${GEAK_MODEL_NAME:-claude-opus-4.8}"
 REPEATS="${REPEATS:-5}"
+# Which host GEAK checkout to mount (lets a bf16 lane use a separate checkout).
+GEAK_DIR_NAME="${GEAK_DIR_NAME:-GEAK-qwen3}"
+# Optional: chain the FIRST job after an existing job id (append to lane tail).
+AFTER_JOB="${AFTER_JOB:-}"
+# Optional: prefix for slurm job names (keep lanes distinguishable).
+JOB_PREFIX="${JOB_PREFIX:-q3}"
 
 KERNELS=(
     rmsnorm.py
@@ -23,11 +29,11 @@ KERNELS=(
     qwen3_decoder_block.py
 )
 
-dep=""
+dep="${AFTER_JOB}"
 for k in "${KERNELS[@]}"; do
     name="${k%.py}"
-    args=(--parsable -J "q3-${name}"
-          --export=ALL,KERNEL=${k},GEAK_LABEL=${LABEL},GEAK_MODEL_NAME=${MODEL},REPEATS=${REPEATS})
+    args=(--parsable -J "${JOB_PREFIX}-${name}"
+          --export=ALL,KERNEL=${k},GEAK_LABEL=${LABEL},GEAK_MODEL_NAME=${MODEL},REPEATS=${REPEATS},GEAK_DIR_NAME=${GEAK_DIR_NAME})
     if [ -n "$dep" ]; then
         args+=(--dependency=afterany:${dep})
     fi

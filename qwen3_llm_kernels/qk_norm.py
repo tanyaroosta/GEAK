@@ -28,7 +28,7 @@ rms_norm_eps = 1e-6
 
 
 def get_inputs():
-    return [torch.randn(batch_size, num_heads, seq_len, head_dim)]
+    return [torch.randn(batch_size, num_heads, seq_len, head_dim, dtype=torch.bfloat16)]
 
 
 def get_init_inputs():

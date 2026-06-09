@@ -21,6 +21,40 @@ def _completed(returncode: int, stdout: str = "", stderr: str = "") -> subproces
     return subprocess.CompletedProcess(args=["bash"], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
+class TestEvalTimeoutResolution:
+    """Verification subprocess timeouts must be env-overridable so heavy kernels
+    (cold recompile in the eval worktree) don't time out and discard a real win.
+    """
+
+    def test_default_when_no_env(self, monkeypatch):
+        from minisweagent.run.postprocess.evaluation import _eval_timeout_s
+
+        monkeypatch.delenv("GEAK_EVAL_CORRECTNESS_TIMEOUT", raising=False)
+        monkeypatch.delenv("GEAK_BENCH_TIMEOUT", raising=False)
+        assert _eval_timeout_s("GEAK_EVAL_CORRECTNESS_TIMEOUT", 600) == 600
+
+    def test_specific_env_wins(self, monkeypatch):
+        from minisweagent.run.postprocess.evaluation import _eval_timeout_s
+
+        monkeypatch.setenv("GEAK_EVAL_CORRECTNESS_TIMEOUT", "2400")
+        monkeypatch.setenv("GEAK_BENCH_TIMEOUT", "999")
+        assert _eval_timeout_s("GEAK_EVAL_CORRECTNESS_TIMEOUT", 600) == 2400
+
+    def test_falls_back_to_bench_timeout(self, monkeypatch):
+        from minisweagent.run.postprocess.evaluation import _eval_timeout_s
+
+        monkeypatch.delenv("GEAK_EVAL_CORRECTNESS_TIMEOUT", raising=False)
+        monkeypatch.setenv("GEAK_BENCH_TIMEOUT", "3000")
+        assert _eval_timeout_s("GEAK_EVAL_CORRECTNESS_TIMEOUT", 600) == 3000
+
+    def test_invalid_value_uses_default(self, monkeypatch):
+        from minisweagent.run.postprocess.evaluation import _eval_timeout_s
+
+        monkeypatch.setenv("GEAK_EVAL_CORRECTNESS_TIMEOUT", "notanint")
+        monkeypatch.delenv("GEAK_BENCH_TIMEOUT", raising=False)
+        assert _eval_timeout_s("GEAK_EVAL_CORRECTNESS_TIMEOUT", 600) == 600
+
+
 @pytest.fixture(autouse=True)
 def _setup_path():
     import sys

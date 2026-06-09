@@ -194,7 +194,9 @@ subprocess and every step):
 | Env var | Default | Controls | Symptom when too low |
 |---------|---------|----------|----------------------|
 | `GEAK_PREFLIGHT_TIMEOUT` | `600` | COMMANDMENT preflight smoke test (`SETUP`+`CORRECTNESS`, run once before optimizing) | `COMMANDMENT PREFLIGHT failed (rc=None): ... timed out after 600 seconds` |
-| `GEAK_BENCH_TIMEOUT` | `600` | baseline **correctness gate** *and* **benchmark** (gate reads this first) | `baseline_metrics.json` has `median_ms: null`, `samples_ms: []` → no speedup measurable → nothing commits |
+| `GEAK_BENCH_TIMEOUT` | `600` | baseline **correctness gate** *and* **benchmark**; also the **fallback** for the eval timeouts below | `baseline_metrics.json` has `median_ms: null`, `samples_ms: []` → no speedup measurable → nothing commits |
+| `GEAK_EVAL_CORRECTNESS_TIMEOUT` | `600` (or `GEAK_BENCH_TIMEOUT`) | per-step/round **verification** CORRECTNESS re-run (cold recompile in the eval worktree) | `verify ... COMMANDMENT CORRECTNESS failed (rc=None): ... timed out after 600 seconds` → a real win is discarded, ESCALATE triggers |
+| `GEAK_EVAL_BENCHMARK_TIMEOUT` | `1800` (or `GEAK_BENCH_TIMEOUT`) | verification FULL_BENCHMARK / BENCHMARK re-run | verified benchmark times out → no verified speedup |
 | `GEAK_PROFILE_TIMEOUT` | `120` | profiler-mcp invocation per profile | profile stage hangs / aborts |
 
 ```bash

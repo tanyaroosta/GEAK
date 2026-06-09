@@ -18,7 +18,9 @@ from minisweagent.tools.strategy_manager import (
     Baseline,
     Strategy,
     StrategyManager,
+    StrategyManagerTool,
     StrategyStatus,
+    _has_usable_metrics,
 )
 
 
@@ -123,3 +125,35 @@ def test_create_fresh_file_unchanged(tmp_path):
     )
     loaded = mgr.load()
     assert [s.name for s in loaded.strategies] == ["A", "B"]
+
+
+def test_has_usable_metrics():
+    assert _has_usable_metrics(Baseline(metrics={"latency_ms": "100"})) is True
+    assert _has_usable_metrics(Baseline(metrics={})) is False
+    assert _has_usable_metrics(Baseline(metrics={"": ""})) is False
+    assert _has_usable_metrics(Baseline(metrics={"  ": "  "})) is False
+    assert _has_usable_metrics(None) is False
+
+
+def test_create_preserves_old_baseline_when_new_has_only_empty_metrics(tmp_path):
+    # Regression: an agent re-creating with a junk baseline (e.g. {"": ""} from a
+    # stray ":") must NOT clobber the real prior baseline with a "- :" line.
+    path = tmp_path / ".optimization_strategies.md"
+    StrategyManager(str(path)).create(Baseline(metrics={"latency_ms": "1.46"}), [_make_strategy("S1")])
+
+    StrategyManager(str(path)).create(Baseline(metrics={"": ""}), [_make_strategy("S2")])
+
+    loaded = StrategyManager(str(path)).load()
+    assert loaded.baseline.metrics.get("latency_ms") == "1.46"
+    assert "" not in loaded.baseline.metrics
+
+
+def test_tool_create_drops_empty_metric_key(tmp_path):
+    path = tmp_path / ".optimization_strategies.md"
+    tool = StrategyManagerTool(str(path))
+    # ":" alone parses to an empty key/value; it must be dropped, not rendered "- :".
+    out = tool(command="create", baseline_metrics=[":", "latency_ms: 1.46"], strategies=["S1|desc"])
+    assert out["returncode"] == 0
+    loaded = StrategyManager(str(path)).load()
+    assert loaded.baseline.metrics == {"latency_ms": "1.46"}
+    assert "- :" not in path.read_text()

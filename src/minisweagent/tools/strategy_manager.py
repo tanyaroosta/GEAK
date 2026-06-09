@@ -144,6 +144,17 @@ class StrategyList:
         return "\n".join(lines)
 
 
+def _has_usable_metrics(baseline: "Baseline | None") -> bool:
+    """True if ``baseline`` has at least one non-empty key:value metric.
+
+    Guards against placeholder entries (e.g. a stray ``":"`` parsed to
+    ``{"": ""}``) that render a meaningless ``- :`` baseline line.
+    """
+    if baseline is None or not baseline.metrics:
+        return False
+    return any(str(k).strip() and str(v).strip() for k, v in baseline.metrics.items())
+
+
 class StrategyManager:
     """Strategy list manager."""
 
@@ -195,9 +206,12 @@ class StrategyManager:
                     if s.status in _EXPERIENCE_STATUSES and s.name.strip().lower() not in new_names
                 ]
                 notes = list(old.notes)
-                # Keep the original baseline if the caller didn't supply metrics
-                # (the baseline is a property of the kernel, stable across steps).
-                if not baseline.metrics and old.baseline and old.baseline.metrics:
+                # Keep the original baseline if the caller didn't supply usable
+                # metrics (the baseline is a property of the kernel, stable across
+                # steps). "Usable" excludes empty/whitespace-only key:value pairs
+                # (e.g. a stray ":") that would otherwise render a meaningless
+                # "- :" line and clobber the real prior baseline.
+                if not _has_usable_metrics(baseline) and old.baseline and _has_usable_metrics(old.baseline):
                     baseline = old.baseline
 
         if carried:
@@ -538,6 +552,9 @@ def create(
             typer.echo(f"Warning: Invalid metric format '{metric}', skipping", err=True)
             continue
         key, value = metric.split(":", 1)
+        if not key.strip():
+            typer.echo(f"Warning: empty metric key in '{metric}', skipping", err=True)
+            continue
         metrics[key.strip()] = value.strip()
 
     baseline = Baseline(metrics=metrics, log_file=baseline_log)
@@ -708,7 +725,16 @@ class StrategyManagerTool:
                 if not baseline_metrics:
                     return {"output": "baseline_metrics is required for create command", "returncode": 1}
 
-                metrics = {k.strip(): v.strip() for m in baseline_metrics if ":" in m for k, v in [m.split(":", 1)]}
+                # Skip empty-key entries (e.g. a stray ":" the agent passes),
+                # otherwise the baseline renders as a meaningless "- :" line and
+                # masks the real baseline on a re-create.
+                metrics = {
+                    k.strip(): v.strip()
+                    for m in baseline_metrics
+                    if ":" in m
+                    for k, v in [m.split(":", 1)]
+                    if k.strip()
+                }
                 baseline = Baseline(metrics=metrics, log_file=baseline_log)
                 strategy_list = []
                 if strategies:

@@ -504,6 +504,25 @@ def recapture_commandment_baseline(
     return False
 
 
+def _eval_timeout_s(env_name: str, default: int) -> int:
+    """Resolve a verification subprocess timeout (seconds), env-overridable.
+
+    Precedence: ``<env_name>`` > ``GEAK_BENCH_TIMEOUT`` (the general "give heavy
+    kernels more time" knob) > ``default``. Heavy kernels (e.g. flashmla) cold-
+    recompile in the eval worktree and can exceed the historic hardcoded 600s
+    CORRECTNESS / 1800s BENCHMARK caps, which silently turned a verified win into
+    a "no verified candidate" → no commit.
+    """
+    raw = os.environ.get(env_name) or os.environ.get("GEAK_BENCH_TIMEOUT")
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("evaluation: invalid %s=%r; using %ds", env_name, raw, default)
+        return default
+
+
 def run_correctness_and_benchmark(
     eval_worktree: Path,
     eval_env: dict[str, str],
@@ -533,7 +552,7 @@ def run_correctness_and_benchmark(
                 ["bash", correctness_script],
                 capture_output=True,
                 text=True,
-                timeout=600,
+                timeout=_eval_timeout_s("GEAK_EVAL_CORRECTNESS_TIMEOUT", 600),
                 cwd=str(eval_worktree),
                 env=eval_env,
             )
@@ -626,7 +645,7 @@ def run_correctness_and_benchmark(
                     ["bash", benchmark_script],
                     capture_output=True,
                     text=True,
-                    timeout=1800,
+                    timeout=_eval_timeout_s("GEAK_EVAL_BENCHMARK_TIMEOUT", 1800),
                     cwd=str(eval_worktree),
                     env=eval_env,
                 )

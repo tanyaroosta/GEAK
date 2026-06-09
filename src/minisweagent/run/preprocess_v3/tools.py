@@ -1232,7 +1232,18 @@ def _make_tool_collect_baseline(
                 eval_command = saved_eval
 
         resolved_gpu = gpu_id if gpu_id is not None else agent.config.gpu_id
-        resolved_work_dir = Path(work_dir) if work_dir else None
+        # Default work_dir to THIS run's repo when the orchestrator LLM omits it.
+        # Otherwise resolved_work_dir is None, _build_env can't pin
+        # GEAK_WORK_DIR, and the baseline/correctness subprocess inherits a
+        # stale GEAK_WORK_DIR/GEAK_REPO_ROOT from the launching environment —
+        # which, if it points at a deleted prior run's avo_repo, makes the
+        # sanitized script ``cd`` into a missing dir and fail the gate instantly.
+        if work_dir:
+            resolved_work_dir: Path | None = Path(work_dir)
+        elif getattr(agent.config, "repo", None):
+            resolved_work_dir = Path(agent.config.repo)
+        else:
+            resolved_work_dir = None
 
         if harness_path:
             baseline: BaselineMetrics = collect_baseline_metrics(

@@ -28,12 +28,22 @@ _AVO_CONTRACT = """\
 - You are executing ONE variation step in a continuous evolution run.
 - Lineage best so far: {best_summary}
 - Active direction (assigned by supervisor): "{direction}"
-- You MUST call save_and_test after each meaningful edit.
+- **Work ONLY inside your current working directory (this worktree).** Make ALL
+  kernel edits here. Do NOT `cd` into any other repository path, do NOT edit the
+  original/source repo, and do NOT `git stash`/`git checkout` in another repo for
+  A/B testing. `save_and_test` captures `git diff` of THIS worktree only — edits
+  made anywhere else are invisible, cannot be committed, and are wasted.
+- Run all correctness/benchmark A/B comparisons via `save_and_test` here (it has
+  the run's baseline); do your own measurements inside this worktree, not in an
+  external checkout.
+- You MUST call save_and_test after each meaningful edit. If it reports
+  "NO CODE CHANGES DETECTED" / an empty (0-byte) patch, your edit did NOT land in
+  this worktree — fix that before continuing (you likely edited the wrong path).
 - If this direction shows no improvement after 3 attempts, mark it failed via
   strategy_manager and request the next strategy.
 - DO NOT declare the overall optimization complete — only THIS step ends.
-- Only submit when you have a verified improvement OR you have exhausted this
-  direction and documented why.
+- Only submit when you have a verified improvement (captured as a non-empty patch
+  in THIS worktree) OR you have exhausted this direction and documented why.
 """
 
 

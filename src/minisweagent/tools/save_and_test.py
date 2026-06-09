@@ -242,25 +242,35 @@ class SaveAndTestTool:
             # only as a [SaveAndTest] log line) helps the agent recognise
             # and correct the mistake within the same round.
             if not patch_content.strip():
+                _wt = str(Path(ctx.cwd).resolve()) if ctx and ctx.cwd else "(this worktree)"
                 no_change_warning = (
                     "\n\n"
                     "============================================================\n"
                     "WARNING: NO CODE CHANGES DETECTED in your worktree.\n"
                     "------------------------------------------------------------\n"
                     "This save_and_test call captured an EMPTY patch (0 bytes).\n"
-                    "The benchmark above ran on the BASELINE (unmodified) kernel.py.\n"
+                    "The benchmark above ran on the BASELINE (unmodified) kernel.\n"
                     "\n"
-                    "To test an optimization, you must EDIT kernel.py BEFORE\n"
-                    "calling save_and_test:\n"
-                    "  1. Use the `edit` / `str_replace` / `write` tool to modify\n"
-                    "     kernel.py with your optimization, OR\n"
-                    "  2. `git apply` a patch file you have prepared.\n"
+                    f"save_and_test captures `git diff` of THIS worktree ONLY:\n"
+                    f"  {_wt}\n"
                     "\n"
-                    "save_and_test runs `git diff` to capture your changes — if\n"
-                    "no files were modified, there is nothing to test or verify.\n"
+                    "Most common cause: you edited the kernel in a DIFFERENT repo\n"
+                    "(e.g. the original source tree, or a path you `cd`'d into for\n"
+                    "an A/B test). Those edits are NOT captured and CANNOT commit.\n"
+                    "\n"
+                    "Fix:\n"
+                    "  - Make ALL edits to the kernel file INSIDE the worktree above\n"
+                    "    (do NOT `cd` to another repo path; do NOT git stash there).\n"
+                    "  - Use `edit`/`str_replace`/`write` on the kernel in THIS dir,\n"
+                    "    OR `git apply` your patch here, THEN call save_and_test.\n"
+                    "  - Leave your final winning change applied here before submit.\n"
                     "============================================================\n"
                 )
                 output = output + no_change_warning
+                self._log(
+                    f"[SaveAndTest] EMPTY patch for {patch_name}: no diff in worktree {_wt} "
+                    "(edits may have gone to another repo path)."
+                )
             return {"output": output, "returncode": 0 if test_passed else 1}
 
         except subprocess.TimeoutExpired:

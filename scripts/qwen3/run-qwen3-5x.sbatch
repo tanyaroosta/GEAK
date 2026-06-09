@@ -25,7 +25,9 @@ MOUNTS="${MOUNTS},${DATADIR}/${GEAK_DIR_NAME}/scripts/qwen3/test-qwen3-5x.sh:/da
 MOUNTS="${MOUNTS},${DATADIR}/geak-translate:/data/geak-translate"
 MOUNTS="${MOUNTS},/home/krpeyron/.amd_llm_env:/data/.env"
 
-srun --container-image=${DATADIR}/flydsl-v0.2.0-rocm7.2.4.sqsh \
+FLYDSL_IMAGE="${FLYDSL_IMAGE:-${DATADIR}/flydsl-v0.2.0-rocm7.2.4.sqsh}"
+
+srun --container-image=${FLYDSL_IMAGE} \
      --container-writable \
      --no-container-mount-home \
      --container-mounts="${MOUNTS}" \

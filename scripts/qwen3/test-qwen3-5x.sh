@@ -64,6 +64,22 @@ if [ ! -f "$KERNEL_PATH" ]; then
     echo "ERROR: kernel not found at $KERNEL_PATH"; exit 1
 fi
 
+# Fail-fast: import the kernel and run the PyTorch reference forward once on GPU
+# so a malformed kernel or broken pipeline dies in seconds (not after spinning
+# up the full translation agent).
+echo "--- fail-fast PyTorch forward check ---"
+python3 - "$KERNEL_PATH" <<'PYEOF' || { echo "PIPELINE-ERROR: reference forward failed"; exit 1; }
+import importlib.util, sys, torch
+spec = importlib.util.spec_from_file_location("kref", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+dev = "cuda" if torch.cuda.is_available() else "cpu"
+model = m.Model(*m.get_init_inputs()).to(dev).eval()
+inputs = [x.to(dev) if torch.is_tensor(x) else x for x in m.get_inputs()]
+with torch.no_grad():
+    out = model(*inputs)
+print(f"forward OK on {dev}: out shape={tuple(out.shape)} dtype={out.dtype}")
+PYEOF
+
 mkdir -p "$OUTBASE/${KNAME}"
 SUMMARY="$OUTBASE/${KNAME}/summary.csv"
 echo "rep,success,speedup,rounds,fallbacks,elapsed_s" > "$SUMMARY"

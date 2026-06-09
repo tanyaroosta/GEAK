@@ -256,10 +256,17 @@ class LineageStore:
             data = json.loads(bm.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             return None
-        for key in ("latency_ms", "baseline_ms", "wall_ms", "kernel_ms"):
+        # ``median_ms`` is what collect_baseline_metrics / BaselineMetrics writes;
+        # it MUST come first or the lineage baseline silently seeds latency_ms=None
+        # even when the benchmark succeeded (the others are legacy/alt key names).
+        for key in ("median_ms", "latency_ms", "baseline_ms", "wall_ms", "kernel_ms"):
             val = data.get(key)
             if isinstance(val, (int, float)) and val > 0:
                 return float(val)
+        # Last resort: derive ms from a microsecond duration if present.
+        dur_us = data.get("duration_us")
+        if isinstance(dur_us, (int, float)) and dur_us > 0:
+            return float(dur_us) / 1000.0
         return None
 
     # ------------------------------------------------------------------

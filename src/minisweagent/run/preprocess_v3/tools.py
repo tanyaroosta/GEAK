@@ -1445,6 +1445,7 @@ def _make_tool_commandment_from_user_command(
         # standard GEAK harness flag, synthesize a 4-mode wrapper harness using
         # the legacy eval_contract_adapter so collect_baseline / collect_profile
         # have a real harness_path to point at.
+        synthesized: str | None = None
         if not original_harness_path:
             synthesized = _try_synthesize_shell_contract_harness(
                 cmd,
@@ -1465,6 +1466,18 @@ def _make_tool_commandment_from_user_command(
         # Preserve the sanitized command (with real paths) for
         # collect_baseline before we replace repo_root with ${GEAK_WORK_DIR}.
         eval_command_for_baseline = cmd
+        # When we synthesized a 4-mode harness from a *flagless* compound command
+        # (e.g. ``correctness.sh && perf.sh``), route the COMMANDMENT sections
+        # through that harness with per-mode flags. Otherwise every section runs
+        # the WHOLE compound (``_substitute_mode_flag`` cannot inject a flag into
+        # a flagless command), so the CORRECTNESS section — used by the preflight
+        # smoke test AND every per-step save_and_test — also runs the perf half
+        # and fails (e.g. "no valid execution_time_ms entries"), which in the
+        # unified path re-raises and aborts the whole run. collect_baseline
+        # already drives this harness via ``--benchmark`` successfully, so this
+        # makes the sections consistent and keeps correctness/perf separated.
+        if synthesized and original_harness_path == synthesized:
+            cmd = f"python3 {shlex.quote(original_harness_path)} --correctness"
         # Rewrite hardcoded repo-root paths to ${GEAK_WORK_DIR} so the
         # COMMANDMENT references the agent's worktree at runtime.
         # Use the orchestrator's config.repo (available at preprocess time)

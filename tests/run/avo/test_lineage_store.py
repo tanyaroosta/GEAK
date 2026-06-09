@@ -34,6 +34,39 @@ def test_seed_baseline_creates_v0(tmp_path: Path):
     assert store.best_node.latency_ms == 10.0
 
 
+def test_seed_baseline_reads_median_ms(tmp_path: Path):
+    # collect_baseline_metrics writes the baseline latency under ``median_ms`` —
+    # the lineage reader must recognise it (regression: it only checked
+    # latency_ms/baseline_ms/… and silently seeded latency_ms=None).
+    (tmp_path / "baseline_metrics.json").write_text(
+        json.dumps({"median_ms": 1.464236, "samples_ms": [1.46, 1.47], "duration_us": 1464.236}),
+        encoding="utf-8",
+    )
+    store = LineageStore(tmp_path / "avo_state")
+    store.seed_from_baseline(tmp_path)
+    assert store.best_node.latency_ms == 1.464236
+
+
+def test_seed_baseline_falls_back_to_duration_us(tmp_path: Path):
+    (tmp_path / "baseline_metrics.json").write_text(
+        json.dumps({"median_ms": None, "duration_us": 2500.0}),
+        encoding="utf-8",
+    )
+    store = LineageStore(tmp_path / "avo_state")
+    store.seed_from_baseline(tmp_path)
+    assert store.best_node.latency_ms == 2.5
+
+
+def test_seed_baseline_none_when_no_latency_fields(tmp_path: Path):
+    (tmp_path / "baseline_metrics.json").write_text(
+        json.dumps({"samples_ms": [], "median_ms": None}),
+        encoding="utf-8",
+    )
+    store = LineageStore(tmp_path / "avo_state")
+    store.seed_from_baseline(tmp_path)
+    assert store.best_node.latency_ms is None
+
+
 def test_commit_gate_accepts_improvement(tmp_path: Path):
     store = LineageStore(tmp_path / "avo_state")
     store.seed_from_baseline(tmp_path)

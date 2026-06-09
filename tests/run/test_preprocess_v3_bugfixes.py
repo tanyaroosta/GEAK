@@ -59,10 +59,18 @@ def test_path_a_commandment_runs_user_command_through_run_sh(tmp_path: Path) -> 
     repo = tmp_path / "repo"
     repo.mkdir()
     out_path = tmp_path / "COMMANDMENT.md"
-    raw_command = (
-        f"python3 {repo}/scripts/task_runner.py compile && "
-        "python3 scripts/task_runner.py correctness && "
-        "python3 scripts/task_runner.py performance"
+    # Flagged single harness (no synthesis needed): the COMMANDMENT runs the
+    # user command verbatim through run.sh, with per-mode flag substitution.
+    raw_command = f"python3 {repo}/harness.py --correctness"
+    (repo / "harness.py").write_text(
+        "import argparse\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--correctness', action='store_true')\n"
+        "p.add_argument('--benchmark', action='store_true')\n"
+        "p.add_argument('--profile', action='store_true')\n"
+        "p.add_argument('--full-benchmark', action='store_true')\n"
+        "p.parse_args()\n"
+        "print('harness')\n"
     )
     agent = PreprocessOrchestratorAgent(
         model=object(),
@@ -73,8 +81,8 @@ def test_path_a_commandment_runs_user_command_through_run_sh(tmp_path: Path) -> 
     result = tool(
         run_command=raw_command,
         out_path=str(out_path),
-        modes_covered=["benchmark"],
-        inferred_modes=["correctness", "full_benchmark"],
+        modes_covered=["correctness"],
+        inferred_modes=["benchmark", "full_benchmark"],
     )
 
     text = out_path.read_text()
@@ -84,7 +92,65 @@ def test_path_a_commandment_runs_user_command_through_run_sh(tmp_path: Path) -> 
     assert "${GEAK_WORK_DIR}/run.sh" in text
     assert "cd ${GEAK_WORK_DIR} && python3" not in text
     assert str(repo) not in text
-    assert "${GEAK_WORK_DIR}/scripts/task_runner.py" in text
+    assert "${GEAK_WORK_DIR}/harness.py" in text
+
+
+def test_path_a_flagless_compound_routes_through_synthesized_harness(tmp_path: Path) -> None:
+    """Flagless compound (``correctness.sh && perf.sh``): the COMMANDMENT must
+    drive the synthesized 4-mode harness with per-mode flags, NOT re-run the
+    whole compound in every section. Otherwise the CORRECTNESS section (used by
+    the preflight + every per-step save_and_test) also runs perf and fails
+    (e.g. "no valid execution_time_ms entries"), aborting/blocking the run.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "correctness.sh").write_text("echo correctness\n")
+    (repo / "perf.sh").write_text("echo perf\n")
+    out_path = tmp_path / "COMMANDMENT.md"
+    raw_command = f"bash {repo}/correctness.sh && bash {repo}/perf.sh"
+    agent = PreprocessOrchestratorAgent(
+        model=object(),
+        config=PreprocessOrchestratorConfig(repo=repo),
+    )
+
+    tool = _make_tool_commandment_from_user_command(agent)
+    result = tool(
+        run_command=raw_command,
+        out_path=str(out_path),
+        modes_covered=["correctness", "benchmark"],
+        inferred_modes=["full_benchmark"],
+    )
+
+    assert result["ok"] is True
+    # A 4-mode harness was synthesized and the COMMANDMENT routes through it.
+    assert result["harness_path"] is not None
+    assert "_geak_shell_contract_harness.py" in result["harness_path"]
+
+    text = out_path.read_text()
+    section = _commandment_section(text, "CORRECTNESS")
+    # The CORRECTNESS section must invoke the harness in --correctness mode and
+    # must NOT contain the perf command (the bug being guarded). The harness path
+    # and flag are shlex-quoted, so check substrings rather than contiguity.
+    assert "_geak_shell_contract_harness.py" in section
+    assert "--correctness" in section
+    assert "perf.sh" not in section
+    benchmark = _commandment_section(text, "BENCHMARK")
+    assert "--benchmark" in benchmark
+    assert "perf.sh" not in benchmark
+
+
+def _commandment_section(text: str, header: str) -> str:
+    """Return the body under a ``## <header>`` markdown section."""
+    lines = text.splitlines()
+    out: list[str] = []
+    capturing = False
+    for line in lines:
+        if line.strip().startswith("## "):
+            capturing = line.strip().lstrip("# ").upper().startswith(header.upper())
+            continue
+        if capturing:
+            out.append(line)
+    return "\n".join(out)
 
 
 def test_dispatch_subagent_uses_sandbox_worktree_env(tmp_path: Path) -> None:

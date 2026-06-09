@@ -18,22 +18,31 @@ GEAK_DIR_NAME="${GEAK_DIR_NAME:-GEAK-qwen3}"
 AFTER_JOB="${AFTER_JOB:-}"
 # Optional: prefix for slurm job names (keep lanes distinguishable).
 JOB_PREFIX="${JOB_PREFIX:-q3}"
+# Optional: alternate container image (forwarded to run-qwen3-5x.sbatch).
+FLYDSL_IMAGE="${FLYDSL_IMAGE:-}"
 
-KERNELS=(
-    rmsnorm.py
-    qk_norm.py
-    rope_apply.py
-    swiglu_mlp.py
-    qkv_projection.py
-    gqa_attention.py
-    qwen3_decoder_block.py
-)
+# Default is the full 7-kernel building-block sweep. Override with a
+# space-separated KERNELS env (e.g. "gqa_attention.py qwen3_decoder_block.py")
+# to run a focused subset (used by the attn-only flash-attn re-test).
+if [ -n "${KERNELS:-}" ]; then
+    read -r -a KERNELS <<< "${KERNELS}"
+else
+    KERNELS=(
+        rmsnorm.py
+        qk_norm.py
+        rope_apply.py
+        swiglu_mlp.py
+        qkv_projection.py
+        gqa_attention.py
+        qwen3_decoder_block.py
+    )
+fi
 
 dep="${AFTER_JOB}"
 for k in "${KERNELS[@]}"; do
     name="${k%.py}"
     args=(--parsable -J "${JOB_PREFIX}-${name}"
-          --export=ALL,KERNEL=${k},GEAK_LABEL=${LABEL},GEAK_MODEL_NAME=${MODEL},REPEATS=${REPEATS},GEAK_DIR_NAME=${GEAK_DIR_NAME})
+          --export=ALL,KERNEL=${k},GEAK_LABEL=${LABEL},GEAK_MODEL_NAME=${MODEL},REPEATS=${REPEATS},GEAK_DIR_NAME=${GEAK_DIR_NAME},FLYDSL_IMAGE=${FLYDSL_IMAGE})
     if [ -n "$dep" ]; then
         args+=(--dependency=afterany:${dep})
     fi

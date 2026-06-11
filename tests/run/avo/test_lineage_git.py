@@ -81,6 +81,53 @@ def test_commit_tag_equals_verified_patch(tmp_path: Path):
     assert (repo / "kernel.txt").read_text().strip() == "OPT_v1"
 
 
+def test_commit_message_includes_metrics(tmp_path: Path):
+    """avo-vN commit/tag must carry speedup, latency, strategy, parent, per-shape."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    store = LineageStore(tmp_path / "avo_state")
+    store.seed_from_baseline(tmp_path, repo=repo)
+    # Pin a known baseline latency so the message can show "(baseline ...)".
+    store.committed[0].latency_ms = 4.5112
+
+    patch = _incremental_patch(repo, "OPT_v1\n", tmp_path / "v1.patch")
+    result = VariationResult(
+        step_index=7,
+        step_dir=repo,
+        strategy="vectorized loads",
+        attempts=[AttemptRecord(correctness_passed=True, verified_speedup=1.85)],
+        best_patch_path=patch,
+        best_speedup=1.85,
+        best_latency_ms=2.4385,
+        best_correct=True,
+        per_shape_speedups={"shapeA": 1.9, "shapeB": 1.7},
+        strategy_detail={
+            "expected": "~1.8x by widening global loads to vec4",
+            "details": "used tl.load with vectorized offsets; aligned to 128B",
+        },
+        rationale="Profiling showed memory-bound loads; vectorizing cut DRAM traffic ~40%.",
+    )
+    assert store.maybe_commit(result, repo=repo) is True
+
+    body = _git(repo, "log", "-1", "--format=%B", "avo-v1").stdout
+    # Subject line: greppable one-liner in `git log --oneline`.
+    assert "avo: avo-v1" in body
+    assert "1.850x" in body
+    assert "2.4385ms" in body
+    assert "vectorized loads" in body
+    # Body: full metadata for later auditing.
+    assert "baseline 4.5112ms" in body
+    assert "parent:   avo-v0" in body
+    assert "step:     7" in body
+    assert "shapeA=1.900x" in body and "shapeB=1.700x" in body
+    # Full strategy entry + rationale (the "complete info", not just the label).
+    assert "expected: ~1.8x by widening global loads to vec4" in body
+    assert "details: used tl.load with vectorized offsets" in body
+    assert "rationale:" in body
+    assert "vectorizing cut DRAM traffic ~40%" in body
+
+
 def test_reset_worktree_to_best_restores_verified(tmp_path: Path):
     repo = tmp_path / "repo"
     repo.mkdir()

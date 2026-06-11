@@ -64,6 +64,11 @@ class VariationResult:
     rationale: str = ""
     raw_tail: str = ""
     profiling: dict[str, float] = field(default_factory=dict)
+    # Full strategy entry behind ``strategy`` (the short label), pulled from the
+    # run-wide ``.optimization_strategies.md``: expected / details / result /
+    # description. Written into the commit message body so a committed version is
+    # self-describing in git history. Empty when no entry was recorded.
+    strategy_detail: dict[str, str] = field(default_factory=dict)
 
     @property
     def produced_verified_improvement_candidate(self) -> bool:

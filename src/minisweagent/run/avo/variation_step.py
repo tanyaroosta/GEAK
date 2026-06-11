@@ -285,6 +285,41 @@ def _latest_recorded_strategy(output_dir: Path | None) -> str | None:
         return None
 
 
+def _recorded_strategy_detail(output_dir: Path | None, name: str | None) -> dict[str, str]:
+    """Full entry (expected / details / result / description) for the strategy
+    ``name`` from the run-wide ``.optimization_strategies.md``.
+
+    Used to enrich the commit message body so a committed version is
+    self-describing in git history (not just a short label). Best-effort —
+    returns ``{}`` on any failure or when ``name`` is missing/unmatched.
+    """
+    if output_dir is None or not name:
+        return {}
+    strat_file = Path(output_dir) / ".optimization_strategies.md"
+    if not strat_file.exists():
+        return {}
+    try:
+        from minisweagent.tools.strategy_manager import StrategyManager
+
+        manager = StrategyManager(str(strat_file))
+        target = name.strip().lower()
+        match = None
+        for _idx, strat in manager.list_strategies():
+            if (strat.name or "").strip().lower() == target:
+                match = strat  # last match wins (most recent entry for this name)
+        if match is None:
+            return {}
+        detail: dict[str, str] = {}
+        for key in ("description", "expected", "details", "result"):
+            val = getattr(match, key, None)
+            if val and str(val).strip():
+                detail[key] = str(val).strip()
+        return detail
+    except Exception as exc:  # noqa: BLE001 — strategy detail is best-effort metadata
+        logger.debug("variation step: could not derive strategy detail: %s", exc)
+        return {}
+
+
 def inject_skill_bodies(task_body: str, skills: list[str]) -> str:
     """Force-inject SKILL.md bodies via the existing SkillRuntime discovery.
 
@@ -522,6 +557,9 @@ def run_variation_step(
     result = _collect_result(worker_dir, step_index, strategy_label)
     result.step_dir = step_dir
     result.exit_status = exit_status
+    # Full strategy entry (expected/details/result) behind the short label, for a
+    # self-describing commit message body.
+    result.strategy_detail = _recorded_strategy_detail(output_dir, strategy_label)
     # Capture the agent's rationale + a short raw tail for the evolution log (P-mem-3).
     if agent is not None:
         result.rationale, result.raw_tail = _capture_agent_memory(agent)

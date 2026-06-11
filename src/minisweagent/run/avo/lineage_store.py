@@ -356,18 +356,32 @@ class LineageStore:
         version_id = self._next_version_id()
         git_ref = f"avo-{version_id}"
         parent_ref = self.best_git_ref  # captured BEFORE appending the new node
+        parent_id = self.best_id  # captured BEFORE appending the new node
         stored_patch = self._store_patch(result, version_id)
+        strategy = result.strategy or (self.current_direction().get("strategy") or None)
+        latency_ms = getattr(result, "best_latency_ms", None)
+        commit_message = self._compose_commit_message(
+            git_ref=git_ref,
+            parent_id=parent_id,
+            speedup=candidate_speedup,
+            latency_ms=latency_ms,
+            strategy=strategy,
+            per_shape=result.per_shape_speedups or {},
+            step_index=result.step_index,
+            strategy_detail=getattr(result, "strategy_detail", None) or {},
+            rationale=getattr(result, "rationale", "") or "",
+        )
         if repo is not None and stored_patch is not None:
-            self._materialize_and_tag(repo, parent_ref, stored_patch, git_ref)
+            self._materialize_and_tag(repo, parent_ref, stored_patch, git_ref, message=commit_message)
 
         node = LineageNode(
             id=version_id,
-            parent_id=self.best_id,
+            parent_id=parent_id,
             patch=str(stored_patch) if stored_patch else None,
             git_ref=git_ref,
-            strategy=result.strategy or (self.current_direction().get("strategy") or None),
+            strategy=strategy,
             speedup=candidate_speedup,
-            latency_ms=getattr(result, "best_latency_ms", None),
+            latency_ms=latency_ms,
             committed_at=_now_iso(),
             per_shape=dict(result.per_shape_speedups or {}),
         )
@@ -418,7 +432,88 @@ class LineageStore:
     # Git helpers (worktree reset + tagging)
     # ------------------------------------------------------------------
 
-    def _materialize_and_tag(self, repo: Path, parent_ref: str | None, patch: Path, git_ref: str) -> None:
+    def _baseline_latency_ms(self) -> float | None:
+        """Latency of the v0 baseline node, for speedup/latency context in messages."""
+        for node in self.committed:
+            if node.id == "v0":
+                return node.latency_ms
+        return None
+
+    def _compose_commit_message(
+        self,
+        *,
+        git_ref: str,
+        parent_id: str | None,
+        speedup: float,
+        latency_ms: float | None,
+        strategy: str | None,
+        per_shape: dict[str, float],
+        step_index: int,
+        strategy_detail: dict[str, str] | None = None,
+        rationale: str = "",
+    ) -> str:
+        """Build a rich, greppable commit message for a committed version.
+
+        Subject stays short and scannable in ``git log --oneline``; the body
+        carries the full metadata (latency vs baseline, parent, step, per-shape
+        speedups) plus the full strategy entry (expected/details/result) and the
+        agent's rationale, so a committed version is self-describing straight from
+        git history.
+        """
+        baseline_ms = self._baseline_latency_ms()
+        lat_s = f"{latency_ms:.4f}ms" if isinstance(latency_ms, (int, float)) else "n/a"
+
+        subject_bits = [f"avo: {git_ref}", f"{speedup:.3f}x", lat_s]
+        if strategy:
+            subject_bits.append(strategy.replace("\n", " ").strip())
+        subject = " | ".join(subject_bits)
+        # Git convention: subject line + blank line + body.
+        if len(subject) > 100:
+            subject = subject[:97] + "..."
+
+        body_lines: list[str] = []
+        body_lines.append(f"speedup:  {speedup:.4f}x vs baseline (avo-v0)")
+        if isinstance(latency_ms, (int, float)):
+            if isinstance(baseline_ms, (int, float)) and baseline_ms > 0:
+                body_lines.append(f"latency:  {latency_ms:.4f}ms (baseline {baseline_ms:.4f}ms)")
+            else:
+                body_lines.append(f"latency:  {latency_ms:.4f}ms")
+        body_lines.append(f"strategy: {strategy or '(unspecified)'}")
+        # Full strategy entry behind the short label (expected/details/result/
+        # description), indented under the strategy line.
+        for key in ("description", "expected", "details", "result"):
+            val = (strategy_detail or {}).get(key)
+            if val and val.strip():
+                body_lines.append(f"  {key}: {self._collapse(val)}")
+        body_lines.append(f"parent:   {('avo-' + parent_id) if parent_id else '(none)'}")
+        body_lines.append(f"step:     {step_index}")
+        if per_shape:
+            shapes = "  ".join(f"{k}={v:.3f}x" for k, v in sorted(per_shape.items()))
+            body_lines.append(f"per-shape: {shapes}")
+        # Agent's own rationale for this step (multi-line, kept verbatim but
+        # bounded) — the causal "why" behind the commit.
+        if rationale and rationale.strip():
+            body_lines.append("")
+            body_lines.append("rationale:")
+            body_lines.append(self._indent_block(rationale.strip(), max_chars=2000))
+
+        return subject + "\n\n" + "\n".join(body_lines) + "\n"
+
+    @staticmethod
+    def _collapse(text: str, max_chars: int = 500) -> str:
+        """Single-line a field value (newlines → spaces), bounded."""
+        flat = " ".join(str(text).split())
+        return flat if len(flat) <= max_chars else flat[: max_chars - 3] + "..."
+
+    @staticmethod
+    def _indent_block(text: str, *, max_chars: int = 2000, indent: str = "  ") -> str:
+        """Indent a multi-line block under a heading, bounded to ``max_chars``."""
+        clipped = text if len(text) <= max_chars else text[: max_chars - 3] + "..."
+        return "\n".join(indent + line for line in clipped.splitlines())
+
+    def _materialize_and_tag(
+        self, repo: Path, parent_ref: str | None, patch: Path, git_ref: str, message: str | None = None
+    ) -> None:
         """Make ``git_ref`` authoritatively equal the *verified* patch (A1).
 
         The agent's final worktree may hold a different (or worse) attempt than
@@ -443,12 +538,19 @@ class LineageStore:
                     base,
                 )
             subprocess.run(["git", "-C", str(repo), "add", "-A"], check=False, capture_output=True)
+            commit_msg = message or f"avo: {git_ref}"
             subprocess.run(
-                ["git", "-C", str(repo), "commit", "-m", f"avo: {git_ref}", "--allow-empty"],
+                ["git", "-C", str(repo), "commit", "-m", commit_msg, "--allow-empty"],
                 check=False,
                 capture_output=True,
             )
-            subprocess.run(["git", "-C", str(repo), "tag", "-f", git_ref], check=False, capture_output=True)
+            # Annotate the tag with the same rich message so `git show avo-vN`
+            # surfaces the metrics even without inspecting the commit body.
+            subprocess.run(
+                ["git", "-C", str(repo), "tag", "-f", "-a", git_ref, "-m", commit_msg],
+                check=False,
+                capture_output=True,
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning("LineageStore: materialize/tag %s failed: %s", git_ref, exc)
 

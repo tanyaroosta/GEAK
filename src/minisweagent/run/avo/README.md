@@ -360,6 +360,81 @@ occupancy / tensor-core decisions are arch-aware.
 
 ---
 
+## Inspecting the lineage
+
+Every committed version is queryable two ways — straight from git, or as a table.
+
+### Rich commit messages
+
+Each `avo-v{N}` commit (and its annotated tag) carries the version's metrics, so
+the run is auditable from git history alone:
+
+```text
+avo: avo-v21 | 1.850x | 2.4385ms | shared-mem tiling
+
+speedup:  1.8500x vs baseline (avo-v0)
+latency:  2.4385ms (baseline 4.5112ms)
+strategy: shared-mem tiling
+  expected: ~1.8x by staging Q/K tiles in LDS to cut global loads
+  details:  tile=128x64, double-buffered; padded to resolve bank conflicts
+parent:   avo-v20
+step:     42
+per-shape: shapeA=1.900x  shapeB=1.700x
+
+rationale:
+  Profiling showed the kernel was memory-bound on global loads; staging the
+  Q/K tiles in shared memory cut DRAM traffic and lifted occupancy.
+```
+
+The body carries the **full strategy entry** (expected / details / result, pulled
+from `.optimization_strategies.md`) and the **agent's own rationale** for the
+step — not just the short label — so a committed version is self-describing. The
+short subject label stays scannable in `git log --oneline`.
+
+```bash
+cd <output_dir>/avo_repo
+git log --oneline                 # one scannable line per version
+git show avo-v21                  # full metrics + the diff for that version
+git log --grep="shared-mem"       # find versions by strategy
+```
+
+### Lineage report (table / CSV / Markdown)
+
+`scripts/avo_lineage_report.py` reads `avo_state/lineage.json` and prints a
+version-comparison table (speedup, latency + delta vs baseline, strategy, parent,
+per-shape). The path argument can be the `lineage.json` file **or** any directory
+containing one (the run output dir works — it's searched recursively):
+
+```bash
+# pretty table to stdout (default)
+python scripts/avo_lineage_report.py <output_dir>
+
+# Markdown (paste into docs / a PR)
+python scripts/avo_lineage_report.py <output_dir> --format md  > lineage.md
+
+# CSV (open in Excel / pandas)
+python scripts/avo_lineage_report.py <output_dir> --format csv > lineage.csv
+
+# only the highest-speedup version
+python scripts/avo_lineage_report.py <output_dir> --best-only
+```
+
+```text
+# AVO lineage: .../avo_state/lineage.json
+# versions: 3   best: avo-v2 @ 1.8500x
+
+version  speedup  latency_ms  vs_base  strategy           parent  per_shape
+-------  -------  ----------  -------  -----------------  ------  ---------------------------
+avo-v0   1.0000x  4.5112      1.000x   baseline           -       -
+avo-v1   1.4500x  3.1110      1.450x   vectorized loads   avo-v0  shapeA=1.500x shapeB=1.400x
+avo-v2   1.8500x  2.4385      1.850x   shared-mem tiling  avo-v1  shapeA=1.900x shapeB=1.700x
+```
+
+This reads stored state, so it also works on **older / historical runs**
+regardless of the commit-message format.
+
+---
+
 ## How the supervisor prevents stalling
 
 | Layer | Where | Role |
@@ -445,6 +520,7 @@ design (conflicts with the per-step worktree reset).
 ## See also
 
 - Design doc: [`docs/developer/avo_design.md`](../../../../docs/developer/avo_design.md)
+- Lineage report tool: [`scripts/avo_lineage_report.py`](../../../../scripts/avo_lineage_report.py) (see *Inspecting the lineage*)
 - GEAK quick start: [`docs/quick_start.md`](../../../../docs/quick_start.md)
 - Skill authoring: [`skills/README.md`](../../../../skills/README.md)
 - Subagent authoring: [`subagents/README.md`](../../../../subagents/README.md)

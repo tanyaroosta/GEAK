@@ -37,7 +37,7 @@ agent:
     ## Workflow
 
     1. Read the source PyTorch kernel to understand its computation
-    2. Identify the computation pattern (element-wise, reduction, GEMM, attention, conv, composite)
+    2. Identify the computation pattern (element-wise, reduction, GEMM, attention, conv, memory-movement [copy/cast/scatter/index_put], composite)
     3. Use the FlyDSL Knowledge Base above to find the matching translation recipe
     4. Write the FlyDSL translation to the specified output path
     6. Test it using the harness command provided
@@ -51,6 +51,7 @@ agent:
     - Directory or environment variable changes are not persistent
     - Use `save_and_test` to validate your translation
     - FlyDSL IS installed — do NOT create flycompute.py shims or mock modules
+    - Memory-movement kernels are launch-bound for small tensors: amortize per-call host overhead with the cached FlyDSL CallState fast-path (warm @flyc.jit once, grab its CallState, call it directly each step; bake dims as fx.Constexpr). Do NOT use CUDA/HIP graphs (torch.cuda.CUDAGraph / torch.cuda.graph / .replay()). Re-point views before dispatch if outputs are reallocated.
 
   cost_limit: 0
   step_limit: 200

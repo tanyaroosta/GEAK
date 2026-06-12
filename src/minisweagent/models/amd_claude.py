@@ -58,6 +58,8 @@ class AmdClaudeModel(AmdLlmModelBase):
         self.client = anthropic.Anthropic(
             api_key="dummy",
             base_url=base_url,
+            timeout=float(os.getenv("GEAK_LLM_REQUEST_TIMEOUT", "600")),
+            max_retries=0,
             default_headers={
                 "Ocp-Apim-Subscription-Key": api_key,
                 "user": user,

@@ -119,6 +119,11 @@ _CATEGORY_PATTERNS: dict[str, list[str]] = {
         r"nn\.AvgPool2d",
         r"F\.avg_pool2d",
     ],
+    "memory": [
+        r"\.clone\(", r"\.copy_\(", r"index_put", r"\.index_copy",
+        r"torch\.scatter", r"\.scatter_", r"torch\.gather",
+        r"\.index_fill", r"\.masked_scatter", r"\bnarrow\(",
+    ],
 }
 
 
@@ -126,6 +131,7 @@ _FILENAME_CATEGORY_PATTERNS: dict[str, list[str]] = {
     "attention": [r"(?i)attention|transformer|vision_?attn|mamba|swin"],
     "gemm": [r"(?i)gemm|matmul|bmm"],
     "conv_pool_bn": [r"(?i)conv[123]d|pool|batchnorm"],
+    "memory": [r"(?i)copy|index_put|scatter|gather|kv[_-]?cache|cache"],
 }
 
 
@@ -259,8 +265,16 @@ def _build_condensed_kb(categories: list[str]) -> str:
         "",
         "### GEMM / Linear Replacement (Complete Example — copy-paste, do NOT use torch.mm/matmul/addmm)",
         "```python",
+        "import sys",
+        "sys.path.insert(0, '/data/GEAK/examples/flydsl_preshuffle_gemm')",
         "from kernels.preshuffle_gemm import compile_preshuffle_gemm_a8",
-        "from tests.utils import shuffle_weight",
+        "",
+        "# shuffle_weight is NOT importable from tests.utils; define it inline:",
+        "def shuffle_weight(x, layout=(16, 16)):",
+        "    x_type = x.dtype; IN, IK = layout; BK = IK * 2",
+        "    K = 16 // x.element_size(); BN = IN",
+        "    x_ = x.view(-1, x.shape[-2] // BN, BN, x.shape[-1] // BK, BK // K, K)",
+        "    return x_.permute(0, 1, 3, 4, 2, 5).contiguous().view(*x.shape).view(x_type)",
         "",
         "class Model(nn.Module):",
         "    def __init__(self, in_features, out_features):",
@@ -373,6 +387,32 @@ def _build_condensed_kb(categories: list[str]) -> str:
             "- BatchNorm2d (training): TWO custom @flyc.kernels — stats + params. Copy-paste reference with usage: `cat $(find /data -maxdepth 2 -name bn_kernels_reference.py -print -quit)` (READ THIS FIRST for any BN kernel). DO NOT use `torch.sqrt`, `.rsqrt()`, `.mean()`, `.var()`, `torch.mean`, or `torch.var` in Python — ALL compute ops MUST be inside `@flyc.kernel`.",
         ])
 
+    if "memory" in categories:
+        sections.extend([
+            "",
+            "## Memory-Movement (copy / cast / scatter / index_put)",
+            "These ops do NO math \u2014 cost is launch latency (small tensors) or bandwidth (large). PyTorch memcpy/scatter is already tuned, so the ONLY wins are (a) fewer kernel launches and (b) coalesced access. Aim to match or modestly beat torch; never regress to 0.2x.",
+            "RULE 1 — MANDATORY maximal fusion: collapse ALL data movement into the FEWEST kernel launches. Combine every independent copy/cast/scatter into ONE @flyc.kernel launch per element-WIDTH (16/32/64-bit), tiling per width; a single int/long tensor must NOT force an extra launch. FOLD dtype casts into the SAME kernel that does the scatter/copy (cast-on-store in registers) — never emit a separate cast pass. TARGET: for index_put spanning K dtype-widths, emit AT MOST K launches total (here <=3), NEVER one launch per (tensor,index). Each extra launch is pure host overhead on this launch-bound workload, so a per-case launch pattern is a FAILURE.",
+            "RULE 2 \u2014 Amortize launch overhead via the cached CallState fast-path (small tensors are LAUNCH-bound, not bandwidth-bound): the per-call host cost (jit arg binding + driver dispatch + Python) dominates a sub-0.1ms kernel. Warm the @flyc.jit fn ONCE, grab its compiled CallState, then call that directly every step to skip re-binding. Bake dims as fx.Constexpr so grid/block are fixed (no per-call recompute).",
+            "RULE 2a \u2014 Do NOT use CUDA/HIP graphs: `torch.cuda.CUDAGraph`, `torch.cuda.graph(...)` and `.replay()` are BANNED. Achieve speed via a single fused launch + cached CallState only, NOT by capturing/replaying a graph.",
+            "```python",
+            "# cached CallState fast-path - skips per-call jit binding (NO graphs)",
+            "jitfn(*args, stream=stream)                        # warm up: compile+bind once",
+            "cs = next(iter(jitfn._call_state_cache.values()))",
+            "cs(args + (fx.Stream(stream),))                    # hot path: direct call",
+            "```",
+            "RULE 2b \u2014 Pointer stability: the cached CallState binds to the EXACT device pointers in the args tuple each call. If PyTorch reallocates an output (e.g. torch.empty_like each call), re-point the views before dispatch, else you read/write STALE memory. Prefer persistent out buffers.",
+            "RULE 3 \u2014 Scatter / index_put (`dst[:, idx] = src`, `dst[idx] = src`): write whole CONTIGUOUS rows per index (one row = one coalesced block). Precompute flat params and launch ONE row-copy kernel per case; do NOT route heterogeneous cases through a generic dim-strided scatter helper (uncoalesced access on large tables \u2192 5-10x slower).",
+            "RULE 3a \u2014 index_put MUST hit bandwidth, not parity: build the FULL row-coalesced single-launch kernel (RULE 3) AND wrap it in the cached CallState fast-path with PERSISTENT output buffers. A minimal scatter that only matches torch (~1x) is a FAILURE \u2014 target multiple-x (torch index_put is poorly tuned).",
+            "```python",
+            "# row-scatter params for dst[:, idx] = src",
+            "R = dst.shape[1]; inner = 1",
+            "for sdim in dst.shape[2:]: inner *= sdim",
+            "nidx = idx.shape[0]; nrows = (src.numel() // (nidx * inner)) * nidx",
+            "rowstride = R * inner   # one coalesced copy of nrows*inner elems",
+            "```",
+            "RULE 4 \u2014 bitcopy: pure copies/casts just move bytes; treat bf16/fp16 as i16, long as i64. Use `fx.copy_atom_call` with 128-bit vectors (vec=8 for 16-bit, vec=2 for 64-bit) for peak bandwidth.",
+        ])
     return "\n".join(sections)
 
 
@@ -418,8 +458,16 @@ def _build_medium_kb(categories: list[str]) -> str:
         "",
         "### GEMM / Linear Replacement (Complete Example)",
         "```python",
+        "import sys",
+        "sys.path.insert(0, '/data/GEAK/examples/flydsl_preshuffle_gemm')",
         "from kernels.preshuffle_gemm import compile_preshuffle_gemm_a8",
-        "from tests.utils import shuffle_weight",
+        "",
+        "# shuffle_weight is NOT importable from tests.utils; define it inline:",
+        "def shuffle_weight(x, layout=(16, 16)):",
+        "    x_type = x.dtype; IN, IK = layout; BK = IK * 2",
+        "    K = 16 // x.element_size(); BN = IN",
+        "    x_ = x.view(-1, x.shape[-2] // BN, BN, x.shape[-1] // BK, BK // K, K)",
+        "    return x_.permute(0, 1, 3, 4, 2, 5).contiguous().view(*x.shape).view(x_type)",
         "",
         "class Model(nn.Module):",
         "    def __init__(self, in_features, out_features):",
@@ -694,6 +742,32 @@ def _build_medium_kb(categories: list[str]) -> str:
             "- BatchNorm2d (training): TWO custom @flyc.kernels — stats + params. Copy-paste reference with usage: `cat $(find /data -maxdepth 2 -name bn_kernels_reference.py -print -quit)` (READ THIS FIRST for any BN kernel). DO NOT use `torch.sqrt`, `.rsqrt()`, `.mean()`, `.var()`, `torch.mean`, or `torch.var` in Python — ALL compute ops MUST be inside `@flyc.kernel`.",
         ])
 
+    if "memory" in categories:
+        sections.extend([
+            "",
+            "## Memory-Movement (copy / cast / scatter / index_put)",
+            "These ops do NO math \u2014 cost is launch latency (small tensors) or bandwidth (large). PyTorch memcpy/scatter is already tuned, so the ONLY wins are (a) fewer kernel launches and (b) coalesced access. Aim to match or modestly beat torch; never regress to 0.2x.",
+            "RULE 1 — MANDATORY maximal fusion: collapse ALL data movement into the FEWEST kernel launches. Combine every independent copy/cast/scatter into ONE @flyc.kernel launch per element-WIDTH (16/32/64-bit), tiling per width; a single int/long tensor must NOT force an extra launch. FOLD dtype casts into the SAME kernel that does the scatter/copy (cast-on-store in registers) — never emit a separate cast pass. TARGET: for index_put spanning K dtype-widths, emit AT MOST K launches total (here <=3), NEVER one launch per (tensor,index). Each extra launch is pure host overhead on this launch-bound workload, so a per-case launch pattern is a FAILURE.",
+            "RULE 2 \u2014 Amortize launch overhead via the cached CallState fast-path (small tensors are LAUNCH-bound, not bandwidth-bound): the per-call host cost (jit arg binding + driver dispatch + Python) dominates a sub-0.1ms kernel. Warm the @flyc.jit fn ONCE, grab its compiled CallState, then call that directly every step to skip re-binding. Bake dims as fx.Constexpr so grid/block are fixed (no per-call recompute).",
+            "RULE 2a \u2014 Do NOT use CUDA/HIP graphs: `torch.cuda.CUDAGraph`, `torch.cuda.graph(...)` and `.replay()` are BANNED. Achieve speed via a single fused launch + cached CallState only, NOT by capturing/replaying a graph.",
+            "```python",
+            "# cached CallState fast-path - skips per-call jit binding (NO graphs)",
+            "jitfn(*args, stream=stream)                        # warm up: compile+bind once",
+            "cs = next(iter(jitfn._call_state_cache.values()))",
+            "cs(args + (fx.Stream(stream),))                    # hot path: direct call",
+            "```",
+            "RULE 2b \u2014 Pointer stability: the cached CallState binds to the EXACT device pointers in the args tuple each call. If PyTorch reallocates an output (e.g. torch.empty_like each call), re-point the views before dispatch, else you read/write STALE memory. Prefer persistent out buffers.",
+            "RULE 3 \u2014 Scatter / index_put (`dst[:, idx] = src`, `dst[idx] = src`): write whole CONTIGUOUS rows per index (one row = one coalesced block). Precompute flat params and launch ONE row-copy kernel per case; do NOT route heterogeneous cases through a generic dim-strided scatter helper (uncoalesced access on large tables \u2192 5-10x slower).",
+            "RULE 3a \u2014 index_put MUST hit bandwidth, not parity: build the FULL row-coalesced single-launch kernel (RULE 3) AND wrap it in the cached CallState fast-path with PERSISTENT output buffers. A minimal scatter that only matches torch (~1x) is a FAILURE \u2014 target multiple-x (torch index_put is poorly tuned).",
+            "```python",
+            "# row-scatter params for dst[:, idx] = src",
+            "R = dst.shape[1]; inner = 1",
+            "for sdim in dst.shape[2:]: inner *= sdim",
+            "nidx = idx.shape[0]; nrows = (src.numel() // (nidx * inner)) * nidx",
+            "rowstride = R * inner   # one coalesced copy of nrows*inner elems",
+            "```",
+            "RULE 4 \u2014 bitcopy: pure copies/casts just move bytes; treat bf16/fp16 as i16, long as i64. Use `fx.copy_atom_call` with 128-bit vectors (vec=8 for 16-bit, vec=2 for 64-bit) for peak bandwidth.",
+        ])
     return "\n".join(sections)
 
 

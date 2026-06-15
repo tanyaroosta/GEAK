@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -27,83 +28,63 @@ from minisweagent.run.postprocess.benchmark_parsing import (
 from minisweagent.run.utils.generated_artifacts import (
     generated_helper_excludes,
     jit_cache_diff_basename_excludes,
+    jit_cache_env,
+    strip_already_present_additions,
+    strip_excluded_sections,
     strip_jit_cache_sections,
 )
 
 logger = logging.getLogger(__name__)
 
 
-def _normalize_diff_ruN_to_git(patch_text: str, base_repo: Path, cwd: Path) -> str:
-    """Rewrite ``diff -ruN`` headers (absolute paths) to git-style relative.
+def _normalize_noindex_to_relative(patch_text: str, base_repo: Path, cwd: Path) -> str:
+    """Strip absolute base/cwd prefixes from ``git diff --no-index`` headers.
 
-    ``diff -ruN /abs/base /abs/cwd`` produces headers like::
+    ``git diff --no-index /abs/base /abs/cwd`` emits git-style headers that
+    already carry ``/dev/null`` and ``new file mode`` lines for created files,
+    but the ``a/`` and ``b/`` paths keep the absolute prefixes::
 
-        diff -ruN /abs/base/kernel.py /abs/cwd/kernel.py
-        --- /abs/base/kernel.py    2026-04-17 19:10:02 +0000
-        +++ /abs/cwd/kernel.py     2026-04-19 01:21:00 +0000
+        diff --git a/abs/cwd/newfile.py b/abs/cwd/newfile.py
+        new file mode 100644
+        --- /dev/null
+        +++ b/abs/cwd/newfile.py
 
-    ``git apply`` rejects these because it can't find ``/abs/base/kernel.py``.
-    Rewrite to::
+    ``git apply`` needs repo-relative paths, so rewrite to::
 
-        diff --git a/kernel.py b/kernel.py
-        --- a/kernel.py
-        +++ b/kernel.py
+        diff --git a/newfile.py b/newfile.py
+        new file mode 100644
+        --- /dev/null
+        +++ b/newfile.py
 
-    The relative path is derived by stripping the ``base_repo`` / ``cwd``
-    prefix from each header line. Returns the input unchanged if no
-    rewrite is needed.
+    Only ``diff --git ``, ``--- ``, and ``+++ `` header lines are touched;
+    ``/dev/null``, ``new file mode``, ``index``, and hunk lines pass through
+    untouched. Both base and cwd prefixes are stripped from both the ``a/``
+    and ``b/`` sides because ``git diff --no-index`` uses the cwd path on both
+    sides for a newly created file. Returns the input unchanged if empty.
     """
     if not patch_text:
         return patch_text
-    base_str = str(Path(base_repo).resolve()).rstrip("/")
-    cwd_str = str(Path(cwd).resolve()).rstrip("/")
+    base_rel = str(Path(base_repo).resolve()).lstrip("/").rstrip("/")
+    cwd_rel = str(Path(cwd).resolve()).lstrip("/").rstrip("/")
+
+    # ``a/<abs>/`` -> ``a/`` and ``b/<abs>/`` -> ``b/`` for both trees.
+    replacements = [
+        (f"a/{base_rel}/", "a/"),
+        (f"a/{cwd_rel}/", "a/"),
+        (f"b/{base_rel}/", "b/"),
+        (f"b/{cwd_rel}/", "b/"),
+    ]
 
     out_lines: list[str] = []
     rewrote = False
     for line in patch_text.splitlines():
-        if line.startswith("diff -ruN "):
-            # Try to derive the relative path of the changed file from the
-            # second argument (the cwd-side path).
-            parts = line.split()
-            if len(parts) >= 4:
-                rel = parts[-1]
-                if rel.startswith(cwd_str + "/"):
-                    rel = rel[len(cwd_str) + 1 :]
-                elif rel.startswith(base_str + "/"):
-                    rel = rel[len(base_str) + 1 :]
-                out_lines.append(f"diff --git a/{rel} b/{rel}")
-                rewrote = True
-                continue
-        if line.startswith("--- "):
-            payload = line[4:].split("\t", 1)[0].strip()
-            if payload == "/dev/null":
-                out_lines.append("--- /dev/null")
-                continue
-            rel = payload
-            for prefix in (base_str + "/", cwd_str + "/"):
-                if rel.startswith(prefix):
-                    rel = rel[len(prefix) :]
-                    break
-            else:
-                # Fall back to basename if neither prefix matches.
-                rel = Path(payload).name
-            out_lines.append(f"--- a/{rel}")
-            rewrote = True
-            continue
-        if line.startswith("+++ "):
-            payload = line[4:].split("\t", 1)[0].strip()
-            if payload == "/dev/null":
-                out_lines.append("+++ /dev/null")
-                continue
-            rel = payload
-            for prefix in (base_str + "/", cwd_str + "/"):
-                if rel.startswith(prefix):
-                    rel = rel[len(prefix) :]
-                    break
-            else:
-                rel = Path(payload).name
-            out_lines.append(f"+++ b/{rel}")
-            rewrote = True
+        if line.startswith(("diff --git ", "--- ", "+++ ")):
+            new_line = line
+            for needle, sub in replacements:
+                if needle in new_line:
+                    new_line = new_line.replace(needle, sub)
+                    rewrote = True
+            out_lines.append(new_line)
             continue
         out_lines.append(line)
 
@@ -132,6 +113,7 @@ class SaveAndTestContext:
     # Without this, a 30-min benchmark started here would run past the
     # ``--mode quick`` budget because nothing else in the call stack tracks it.
     registry: "ProcessRegistry | None" = None
+    gpu_manager: Any = None
 
 
 def _tracked_subprocess_run(
@@ -516,6 +498,15 @@ class SaveAndTestTool:
                     continue
                 test_env[str(key)] = str(value)
         test_env["PYTHONUNBUFFERED"] = "1"
+        # Layer 1 (primary) of the "no JIT artifacts in the round patch" fix:
+        # relocate Triton/JIT caches OUTSIDE the worktree (ctx.cwd) so the
+        # per-round ``git diff`` capture never sweeps compiled blobs into the
+        # patch (that broke the reactor's clean-checkout re-apply and pinned the
+        # A/B speedup at 1.0x, hiding real wins like fused_moe +1.68x). Set last
+        # so it overrides any stale in-worktree TRITON_CACHE_DIR inherited via
+        # env_vars; the sanitized harness (R5) defers to GEAK_JIT_CACHE_DIR.
+        if ctx and ctx.cwd:
+            test_env.update(jit_cache_env(ctx.cwd))
         return test_env
 
     @staticmethod
@@ -597,6 +588,72 @@ class SaveAndTestTool:
         profile_env: dict[str, str],
         gpu_devices: str,
     ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        ctx = self.context
+        if ctx and ctx.gpu_manager is not None:
+            raw_result = self._run_patch_profile_via_manager(
+                harness_path=harness_path,
+                gpu_devices=gpu_devices,
+                workdir=ctx.cwd if ctx else None,
+            )
+        else:
+            raw_result = self._run_patch_profile_direct(
+                harness_path=harness_path,
+                profile_env=profile_env,
+                gpu_devices=gpu_devices,
+            )
+
+        metrics: dict[str, Any] = {}
+        if raw_result:
+            try:
+                from minisweagent.run.preprocess.baseline import build_baseline_metrics
+
+                metrics = build_baseline_metrics(raw_result, include_all=True)
+            except Exception:
+                logger.debug("build_baseline_metrics failed; using empty metrics", exc_info=True)
+                metrics = {}
+        return raw_result, metrics
+
+    def _run_patch_profile_via_manager(
+        self,
+        *,
+        harness_path: Path,
+        gpu_devices: str,
+        workdir: str | None,
+    ) -> dict[str, Any] | None:
+        """Profile via GPUManager — runs in a clean subprocess, no os.environ mutation."""
+        from minisweagent.run.preprocess.profiler_runner import run_profiler_with_handle
+        from minisweagent.run.utils.gpu_manager import GpuJob
+
+        ctx = self.context
+
+        def _gpu_job(gpus: list[int], env_overrides: dict[str, str]) -> dict[str, Any] | None:
+            return run_profiler_with_handle(
+                perf_cmd=f"python {harness_path} --profile",
+                backend="metrix",
+                gpu_id=gpus[0],
+                workdir=workdir,
+                num_replays=3,
+                quick=True,
+                registry=ctx.registry if ctx else None,
+            )
+
+        return ctx.gpu_manager.run(
+            GpuJob(
+                fn=_gpu_job,
+                num_gpus=1,
+                timeout=float(ctx.timeout) if ctx else None,
+                label=f"profile:{Path(harness_path).stem}",
+            )
+        )
+
+    def _run_patch_profile_direct(
+        self,
+        *,
+        harness_path: Path,
+        profile_env: dict[str, str],
+        gpu_devices: str,
+    ) -> dict[str, Any] | None:
+        """Legacy in-process profile path (no gpu_manager available)."""
         from minisweagent.run.pipeline_helpers import _ensure_mcp_importable
 
         _ensure_mcp_importable()
@@ -614,17 +671,7 @@ class SaveAndTestTool:
             )
         finally:
             self._restore_process_env(previous, newly_added)
-
-        metrics: dict[str, Any] = {}
-        if raw_result:
-            try:
-                from minisweagent.run.preprocess.baseline import build_baseline_metrics
-
-                metrics = build_baseline_metrics(raw_result, include_all=True)
-            except Exception:
-                logger.debug("build_baseline_metrics failed; using empty metrics", exc_info=True)
-                metrics = {}
-        return raw_result, metrics
+        return raw_result
 
     def _save_profile_output(self, patch_name: str, profile_payload: dict[str, Any]) -> str | None:
         ctx = self.context
@@ -728,6 +775,59 @@ class SaveAndTestTool:
                 )
         return lines
 
+    def _source_pathspecs(self, cwd: str) -> list[str]:
+        """Return *cwd*-relative pathspecs for the agent's declared editable source.
+
+        Layer 3 (allowlist) of the "no JIT artifacts in the round patch" fix:
+        ``SaveAndTestContext.source_file_paths`` carries the files the agent is
+        allowed to modify. When known, the patch capture scopes its ``git diff``
+        to these so it can only ever record genuine source edits. Entries are
+        normalised to be relative to *cwd* (the worktree) -- accepting absolute
+        paths, paths relative to the worktree, and paths relative to
+        ``base_repo_path`` -- and filtered to those that actually exist in the
+        worktree. Returns ``[]`` when no editable set is configured (callers
+        then fall back to the blanket worktree diff).
+        """
+        ctx = self.context
+        raw = list(ctx.source_file_paths or []) if ctx else []
+        if not raw:
+            return []
+        cwd_path = Path(cwd).resolve()
+        base = Path(ctx.base_repo_path).resolve() if ctx and ctx.base_repo_path else None
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            if not item:
+                continue
+            p = Path(str(item))
+            candidates: list[Path] = []
+            if p.is_absolute():
+                candidates.append(p)
+            else:
+                candidates.append(cwd_path / p)
+                if base is not None:
+                    candidates.append(base / p)
+            rel: str | None = None
+            for cand in candidates:
+                try:
+                    cand_res = cand.resolve()
+                except OSError:
+                    continue
+                for root in (cwd_path, base):
+                    if root is None:
+                        continue
+                    try:
+                        rel = str(cand_res.relative_to(root))
+                        break
+                    except ValueError:
+                        continue
+                if rel is not None:
+                    break
+            if rel and rel not in seen and (cwd_path / rel).exists():
+                seen.add(rel)
+                out.append(rel)
+        return out
+
     def _get_patch_content(self) -> str:
         """Get current changes as patch content."""
         ctx = self.context
@@ -775,9 +875,36 @@ class SaveAndTestTool:
                 # Build / compile caches
                 "__hip_fatbin/",
                 ".cache/",
+                # JIT runtime caches (TRITON_CACHE_DIR like .triton_cache_geak,
+                # .aiter_jit, flydsl_cache, ...) and compile outputs (*.hsaco,
+                # *.amdgcn, IR dumps). Pre-excluded so the diff never renders the
+                # ~680 KB of per-round JIT blobs that otherwise broke re-apply.
+                *jit_cache_diff_basename_excludes(),
                 *self._generated_helper_excludes(),
             ]
             exclude_args = " ".join(f"':(exclude){entry}'" for entry in excludes)
+
+            # Layer 3 (allowlist) of the patch-capture fix: when the agent's
+            # editable source set is known, scope the diff to it so the captured
+            # patch can ONLY contain genuine source edits -- never environmental
+            # noise (JIT caches, hipified copies, profiler dumps). Falls back to
+            # the blanket worktree diff below if the scoped capture is empty, so
+            # an edit outside the declared set is never silently dropped.
+            source_specs = self._source_pathspecs(cwd)
+            if source_specs:
+                spec_args = " ".join(shlex.quote(s) for s in source_specs)
+                scoped = subprocess.run(
+                    f"git add -N -- {spec_args} && git diff -- {spec_args} {exclude_args}",
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    shell=True,
+                )
+                if scoped.returncode == 0 and scoped.stdout.strip():
+                    return self._sanitize_captured_patch(scoped.stdout)
+                # else: fall through to the blanket diff (don't lose real edits).
+
             result = subprocess.run(
                 f"git add -N . && git diff -- . {exclude_args}",
                 cwd=cwd,
@@ -787,8 +914,8 @@ class SaveAndTestTool:
                 shell=True,
             )
             if result.returncode == 0 and result.stdout.strip():
-                return self._strip_jit_cache_from_patch(result.stdout)
-            # Fall through to diff -ruN when git diff fails or returns empty.
+                return self._sanitize_captured_patch(result.stdout)
+            # Fall through to ``git diff --no-index`` when git diff fails or returns empty.
 
         if ctx.base_repo_path and ctx.base_repo_path.exists():
             excludes = [
@@ -814,9 +941,9 @@ class SaveAndTestTool:
                 ".cache",
                 # JIT runtime caches (.aiter_jit, .triton, flydsl_cache,
                 # torch_compile_cache, triton_cache) are pre-excluded here so
-                # ``diff -ruN`` never scans them in the first place. The
-                # ``_strip_jit_cache_from_patch`` post-filter below still runs
-                # as defence-in-depth, but pre-excluding avoids walking
+                # ``git diff --no-index`` never scans them in the first place.
+                # The ``_strip_jit_cache_from_patch`` post-filter below still
+                # runs as defence-in-depth, but pre-excluding avoids walking
                 # potentially large cache trees and keeps the captured patch
                 # narrower from the start.
                 *jit_cache_diff_basename_excludes(),
@@ -827,13 +954,27 @@ class SaveAndTestTool:
                 if run_dir_name:
                     excludes.append(run_dir_name)
 
+            # ``git diff --no-index`` is git-native (unlike plain ``diff -ruN``):
+            # it emits ``--- /dev/null`` + ``new file mode`` for files the agent
+            # created and derives the executable bit from ``stat`` for free, so a
+            # later ``git apply`` recreates new files with the right mode. The
+            # only post-processing needed is stripping the absolute base/cwd
+            # prefixes from the ``a/`` ``b/`` headers. ``--no-index`` exits 1 when
+            # there are differences (like plain diff), so the return code is
+            # intentionally ignored and we read stdout directly.
+            #
+            # NOTE: pathspecs (``-- :(exclude)...``) are deliberately NOT passed
+            # here. ``git diff --no-index`` rejects any pathspec on git < ~2.45
+            # (it errors with a usage message and returns an empty patch, which
+            # silently drops the agent's entire change set on those gits, e.g.
+            # 2.34 on Ubuntu 22.04 CI). Excludes are applied to the rendered
+            # patch via ``strip_excluded_sections`` instead, which is portable.
             result = subprocess.run(
                 [
+                    "git",
                     "diff",
-                    "-ruN",
-                    "--exclude=.git",
-                    "--exclude=__pycache__",
-                    *[f"--exclude={p}" for p in excludes if p not in (".git", "__pycache__")],
+                    "--no-index",
+                    "--no-color",
                     str(ctx.base_repo_path),
                     str(cwd),
                 ],
@@ -841,13 +982,9 @@ class SaveAndTestTool:
                 text=True,
                 timeout=30,
             )
-            # Normalize ``diff -ruN`` headers into git-style relative paths
-            # so that ``git apply`` in the eval worktree can apply the patch
-            # without choking on absolute paths like
-            # ``--- /home/user/repo/.../kernel.py``. Otherwise eval fails
-            # with "kernel.py: No such file or directory".
-            normalized = _normalize_diff_ruN_to_git(result.stdout, ctx.base_repo_path, cwd)
-            return self._strip_jit_cache_from_patch(normalized)
+            normalized = _normalize_noindex_to_relative(result.stdout, ctx.base_repo_path, cwd)
+            filtered, _ = strip_excluded_sections(normalized, excludes)
+            return self._strip_jit_cache_from_patch(filtered)
 
         return ""
 
@@ -870,6 +1007,41 @@ class SaveAndTestTool:
                 len(removed),
                 ", ".join(removed[:3]),
             )
+        return sanitized
+
+    def _sanitize_captured_patch(self, patch_text: str) -> str:
+        """Reduce a ``git diff`` capture to genuine source edits only.
+
+        Two scrubs, both keyed off the same root cause that pinned GEAK's A/B
+        speedup at 1.0x:
+
+        1. JIT/compile-cache sections (TRITON_CACHE_DIR blobs, IR dumps) -- the
+           ~680 KB of ``.triton_cache_geak/<hash>/fused_moe_kernel.*`` that broke
+           re-apply.
+        2. New-file additions for files that already exist in the base repo
+           (``base_repo_path``). ``git add -N .`` lists every untracked,
+           non-ignored file (quant configs, hipified ``*.hip``, profilers) as an
+           addition; ``create_worktree`` later seeds the eval worktree with those
+           same files, so re-adding them aborts the atomic apply with "already
+           exists". They are environmental, not agent-authored, so dropping them
+           leaves only the real edit (e.g. the ``get_default_config`` change).
+        """
+
+        if not patch_text:
+            return patch_text
+        sanitized = self._strip_jit_cache_from_patch(patch_text)
+
+        ctx = self.context
+        base = ctx.base_repo_path if ctx else None
+        if base is not None and Path(base).exists():
+            sanitized, removed = strip_already_present_additions(sanitized, base)
+            if removed:
+                logger.info(
+                    "save_and_test: dropped %d environmental addition(s) already present in "
+                    "base repo from captured patch (sample: %s)",
+                    len(removed),
+                    ", ".join(removed[:3]),
+                )
         return sanitized
 
     # Evaluation infrastructure files that agents must never modify.
@@ -1101,17 +1273,42 @@ class SaveAndTestTool:
         test_command = self._ensure_test_script_exists(test_command)
         self._log(f"[SaveAndTest] Running: {test_command}")
 
+        if ctx.gpu_manager is not None:
+            return self._run_test_via_gpu_manager(test_command, test_env)
+        return self._run_test_direct(test_command, test_env)
+
+    def _run_test_via_gpu_manager(self, test_command: str, test_env: dict[str, str]) -> tuple[str, bool, int]:
+        """Run test through GPUManager — GPU acquired only for subprocess duration."""
+        from minisweagent.run.utils.gpu_manager import GpuJob
+
+        ctx = self.context
+
+        def _gpu_job(gpus: list[int], env_overrides: dict[str, str]) -> tuple[str, bool, int]:
+            merged_env = {**test_env, **env_overrides}
+            return self._run_test_subprocess(test_command, merged_env)
+
+        return ctx.gpu_manager.run(
+            GpuJob(
+                fn=_gpu_job,
+                num_gpus=1,
+                timeout=ctx.timeout,
+                label=f"save_and_test:{Path(ctx.cwd).name}",
+            ),
+        )
+
+    def _run_test_direct(self, test_command: str, test_env: dict[str, str]) -> tuple[str, bool, int]:
+        """Run test directly (legacy path when no GPUManager is available)."""
+        return self._run_test_subprocess(test_command, test_env)
+
+    def _run_test_subprocess(self, test_command: str, test_env: dict[str, str]) -> tuple[str, bool, int]:
+        """Execute test command as a subprocess and return (output, passed, returncode)."""
+        ctx = self.context
+
         with tempfile.NamedTemporaryFile(mode="w+", delete=False, suffix=".txt") as tmp:
             tmp_file = tmp.name
 
         try:
             wrapped_cmd = f"({test_command}) > {tmp_file} 2>&1; echo $? > {tmp_file}.exitcode"
-            # The test command is the long-running one (benchmarks routinely
-            # take 5-30 minutes). Track its Popen with the run-level registry
-            # so the budget watchdog can ``os.killpg`` it (and its GPU
-            # grandchildren) on a wall-clock timeout. Falls back to a plain
-            # ``subprocess.run``-equivalent when no registry is wired (tests,
-            # ad-hoc invocations).
             _tracked_subprocess_run(
                 wrapped_cmd,
                 registry=ctx.registry,

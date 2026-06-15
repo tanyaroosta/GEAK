@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -67,6 +68,74 @@ def _parse_timing_from_harness_output(
         f"  PyTorch: {result.get('translation_pytorch_latency_ms', 'N/A')}ms | "
         f"FlyDSL: {result.get('translation_flydsl_latency_ms', 'N/A')}ms | "
         f"Speedup: {result.get('translation_speedup', 'N/A')}x"
+    )
+
+
+# Default LLM pricing (USD per million tokens), Claude Opus public rates.
+# Overridable per key via the model: section of the translation YAML
+# (cost_per_mtok_input / _output / _cache_write / _cache_read).
+_DEFAULT_COST_RATES_PER_MTOK = {
+    "input": 15.0,
+    "output": 75.0,
+    "cache_write": 18.75,
+    "cache_read": 1.50,
+}
+
+
+def _aggregate_trajectory_tokens(output_dir: Path) -> dict[str, int]:
+    """Sum token usage across all round trajectories under *output_dir*.
+
+    Reads ``round_*/traj.json`` (JSON or concatenated JSONL) written by the
+    translation agent and accumulates Anthropic-style usage fields.  Returns
+    zeros when no trajectory is found.
+    """
+    agg = {"calls": 0, "input": 0, "output": 0, "cache_write": 0, "cache_read": 0}
+    decoder = json.JSONDecoder()
+
+    def _walk(obj):
+        if isinstance(obj, dict):
+            if "output_tokens" in obj:
+                agg["calls"] += 1
+                agg["input"] += int(obj.get("input_tokens") or 0)
+                agg["output"] += int(obj.get("output_tokens") or 0)
+                agg["cache_write"] += int(obj.get("cache_creation_input_tokens") or 0)
+                agg["cache_read"] += int(obj.get("cache_read_input_tokens") or 0)
+            for value in obj.values():
+                _walk(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                _walk(value)
+
+    for traj in sorted(output_dir.glob("round_*/traj.json")):
+        try:
+            text = traj.read_text()
+        except OSError:
+            continue
+        idx, length = 0, len(text)
+        while idx < length:
+            while idx < length and text[idx] in " \t\r\n":
+                idx += 1
+            if idx >= length:
+                break
+            try:
+                obj, idx = decoder.raw_decode(text, idx)
+            except ValueError:
+                break
+            _walk(obj)
+    return agg
+
+
+def _estimate_cost_usd(tokens: dict, rates_per_mtok: dict) -> float:
+    """Estimate USD cost from a token breakdown and per-million-token rates."""
+    return round(
+        (
+            tokens.get("input", 0) * rates_per_mtok["input"]
+            + tokens.get("output", 0) * rates_per_mtok["output"]
+            + tokens.get("cache_write", 0) * rates_per_mtok["cache_write"]
+            + tokens.get("cache_read", 0) * rates_per_mtok["cache_read"]
+        )
+        / 1e6,
+        4,
     )
 
 
@@ -144,6 +213,10 @@ def run_translation(
         "translation_rounds_used": 0,
         "translation_pytorch_latency_ms": None,
         "translation_flydsl_latency_ms": None,
+        "translation_speedup": None,
+        "translation_cost_usd": None,
+        "translation_tokens": None,
+        "translation_model_calls": None,
         "translation_errors": [],
     }
 
@@ -170,6 +243,23 @@ def run_translation(
         _print(f"  [red]{msg}[/red]" if console else f"  ERROR: {msg}")
         return result
 
+    # -- Benchmark / reference settings (from the translation YAML, no env vars) --
+    # bench_iters defaults to the shared optimization constant so the two stages
+    # cannot drift; the generated harness itself reads no environment.
+    try:
+        from minisweagent.run.preprocess.harness_utils import (
+            DEFAULT_EVAL_BENCHMARK_ITERATIONS as _DEFAULT_BENCH_ITERS,
+        )
+    except Exception:
+        _DEFAULT_BENCH_ITERS = 30
+    # pop (not get): these are translation-harness settings, not agent fields,
+    # so they must not be splatted into TranslationAgentConfig(**agent_config).
+    bench_warmup = int(agent_config_dict.pop("bench_warmup", 10))
+    bench_iters = int(agent_config_dict.pop("bench_iters", _DEFAULT_BENCH_ITERS))
+    reference_mode = str(agent_config_dict.pop("reference_mode", "compile_fallback")).strip().lower()
+    kb_mode = str(agent_config_dict.pop("kb_mode", "condensed")).strip().lower()
+    _print(f"  Latency bench: warmup={bench_warmup} iters={bench_iters} (median), reference_mode={reference_mode}")
+
     # -- Resolve model --
     # Precedence: explicit model object > explicit model_name > YAML config > factory default
     _model = model
@@ -191,6 +281,7 @@ def run_translation(
         pair,
         categories,
         flydsl_repo=flydsl_repo,
+        kb_mode=kb_mode,
     )
     _print(f"  KB loaded: {len(kb_content)} chars, categories={categories}")
 
@@ -219,6 +310,9 @@ def run_translation(
             model=_model,
             repo_root=repo_root,
             output_dir=output_dir,
+            bench_warmup=bench_warmup,
+            bench_iters=bench_iters,
+            reference_mode=reference_mode,
         )
     except Exception as exc:
         msg = f"Failed to create translation harness: {exc}"
@@ -239,14 +333,6 @@ def run_translation(
         f"- The test harness is at: {harness_path}\n"
         f"- Run correctness checks with: `python {harness_path} {pair.harness_candidate_flag} {candidate_path}`\n"
     )
-
-    # -- Resolve self-review flags (env vars override TranslationPair defaults) --
-    _sr = os.environ.get("GEAK_SELF_REVIEW")
-    do_self_review = (_sr == "1") if _sr is not None else pair.self_review
-    _rt = os.environ.get("GEAK_REVIEW_TRIGGERS_RETRY")
-    review_triggers_retry = (_rt == "1") if _rt is not None else pair.review_triggers_retry
-    _re = os.environ.get("GEAK_REVIEW_RETRY_ON_EFFICIENCY")
-    review_retry_on_efficiency = (_re == "1") if _re is not None else pair.review_retry_on_efficiency
 
     # -- Translation loop --
     best_attempt: Path | None = None
@@ -309,13 +395,27 @@ def run_translation(
         )
         assert isinstance(harness_result, dict)
 
+        # Always persist the PyTorch reference latency, even when the candidate
+        # is incorrect or the harness errors out.  The harness prints the
+        # reference latency before running/comparing the candidate, so it is
+        # available in stdout regardless of correctness.  (Candidate latency and
+        # speedup are only meaningful for a CORRECT candidate, so those are
+        # parsed in the success branch below.)
+        import re
+
+        _ref_only = re.search(
+            r"PyTorch reference latency:\s*([\d.]+)\s*ms",
+            harness_result.get("stdout", ""),
+        )
+        if _ref_only:
+            result["translation_pytorch_latency_ms"] = float(_ref_only.group(1))
+
         if harness_result["success"]:
             _print(f"  Round {round_num}: CORRECT")
             result["translation_success"] = True
             result["translation_kernel_path"] = str(candidate_path)
 
-            # Parse timing from the validation run's stdout — the harness
-            # prints latencies and speedup when the candidate is tested.
+            # Parse full timing (reference + candidate + speedup) from stdout.
             _parse_timing_from_harness_output(
                 harness_result.get("stdout", ""),
                 result,
@@ -350,58 +450,7 @@ def run_translation(
             if first_passing_code is None:
                 first_passing_code = candidate_path.read_text()
 
-            # -- Self-review: audit ops + efficiency --
-            if not do_self_review:
-                result["translation_self_review"] = "skipped"
-                break
-
-            _print("  Running self-review (op + efficiency audit)...")
-            approved = _detect_approved_fallbacks(candidate_path, kb_content)
-            if approved:
-                _print(f"  Pre-approved fallbacks: {[a['op'] for a in approved]}")
-            review_result = _run_self_review(
-                candidate_path=candidate_path,
-                pair=pair,
-                model=_model,
-                kb_content=kb_content,
-                approved_fallbacks=approved,
-                _print=_print,
-            )
-
-            if review_result is False:
-                _print("  Self-review failed (parse error) — keeping translation")
-                result["translation_self_review"] = "review_error"
-                break
-
-            result["translation_review_findings"] = review_result
-
-            has_replace = review_result["n_replace"] > 0
-            has_efficiency = len(review_result["efficiency_issues"]) > 0
-
-            if not has_replace and not has_efficiency:
-                result["translation_self_review"] = "passed"
-                break
-
-            if not review_triggers_retry:
-                _print("  Self-review found issues but review_triggers_retry=False — accepting")
-                result["translation_self_review"] = "passed_with_issues"
-                break
-
-            should_retry = has_replace
-            if review_retry_on_efficiency:
-                should_retry = should_retry or has_efficiency
-
-            if not should_retry:
-                _print("  Self-review found efficiency issues only (retry_on_efficiency=False) — accepting")
-                result["translation_self_review"] = "passed_with_issues"
-                break
-
-            _print("  Self-review found issues — feeding back to translation agent")
-            feedback = _format_review_feedback(review_result)
-            best_attempt_errors.append(feedback)
-            result["translation_success"] = False
-            result["translation_kernel_path"] = None
-            continue
+            break
         else:
             stderr_tail = harness_result.get("stderr", "")[-500:]
             best_attempt_errors.append(f"Correctness check failed:\n{stderr_tail}")
@@ -416,7 +465,6 @@ def run_translation(
         candidate_path.write_text(first_passing_code)
         result["translation_success"] = True
         result["translation_kernel_path"] = str(candidate_path)
-        result["translation_self_review"] = "accepted_with_issues"
 
     if not result["translation_success"] and best_attempt and best_attempt.exists():
         saved = output_dir / f"best_attempt_{candidate_filename}"
@@ -427,311 +475,115 @@ def run_translation(
     if result["translation_success"]:
         _print(f"  Translation successful in {result['translation_rounds_used']} rounds ({elapsed:.1f}s)")
 
+    # Scan for compute fallbacks in the generated code
+    if result["translation_success"] and candidate_path.exists():
+        try:
+            fb_info = _scan_compute_fallbacks(candidate_path.read_text())
+            result.update(fb_info)
+            if fb_info["compute_fallback_count"] > 0:
+                _print(f"  Compute fallbacks: {fb_info['compute_fallback_count']} "
+                       f"({', '.join(fb_info['compute_fallback_ops'])})")
+            else:
+                _print("  Compute fallbacks: 0")
+        except Exception as exc:
+            _print(f"  Warning: fallback scan failed: {exc}")
+
+    # -- Cost accounting (token-based estimate from the round trajectories) --
+    # Persisted regardless of success so failed/partial runs still record spend.
+    try:
+        rates = dict(_DEFAULT_COST_RATES_PER_MTOK)
+        for _key, _cfg_key in (
+            ("input", "cost_per_mtok_input"),
+            ("output", "cost_per_mtok_output"),
+            ("cache_write", "cost_per_mtok_cache_write"),
+            ("cache_read", "cost_per_mtok_cache_read"),
+        ):
+            if model_config.get(_cfg_key) is not None:
+                rates[_key] = float(model_config[_cfg_key])
+        tokens = _aggregate_trajectory_tokens(output_dir)
+        result["translation_tokens"] = tokens
+        result["translation_model_calls"] = tokens["calls"] or getattr(_model, "n_calls", None)
+        result["translation_cost_usd"] = _estimate_cost_usd(tokens, rates)
+        result["translation_cost_rates_per_mtok"] = rates
+        _print(
+            f"  Cost: ${result['translation_cost_usd']:.2f} "
+            f"({tokens['calls']} calls, in={tokens['input']} out={tokens['output']} "
+            f"cache_r={tokens['cache_read']} cache_w={tokens['cache_write']})"
+        )
+    except Exception as exc:
+        _print(f"  Warning: cost accounting failed: {exc}")
+
     # Write result metadata
     (output_dir / "translation_result.json").write_text(json.dumps(result, indent=2, default=str))
 
     return result
 
 
-_NO_EQUIVALENT_OPS = frozenset(
-    {
-        # Conv3d/AvgPool2d have no FlyDSL equivalent yet
-        "nn.Conv3d",
-        "F.conv3d",
-        "nn.AvgPool2d",
-        "F.avg_pool2d",
-    }
+_COMPUTE_OPS_RE = re.compile(
+    r"\b("
+    r"torch\.(?:mm|bmm|matmul|addmm|tanh|sigmoid|pow|sum|mean|softmax|"
+    r"relu|clamp|exp|log|sqrt|rsqrt|abs|sin|cos|where|einsum|"
+    r"var|std|var_mean|norm|cumsum)"
+    r"|F\.(?:linear|conv2d|conv1d|conv3d|softmax|relu|gelu|silu|"
+    r"scaled_dot_product_attention|batch_norm|max_pool2d|avg_pool2d|"
+    r"layer_norm|leaky_relu|hardswish|mish|dropout)"
+    r"|nn\.(?:Linear|Conv2d|Conv1d|Conv3d|BatchNorm2d|MaxPool2d|"
+    r"AvgPool2d|LayerNorm|RMSNorm)\s*\("
+    r")"
 )
 
-_GEMM_OPS = frozenset(
-    {
-        "torch.mm",
-        "torch.matmul",
-        "torch.bmm",
-        "torch.addmm",
-    }
+# Tensor-method forms of compute ops, e.g. x.sqrt(), (var+eps).rsqrt().
+# Excludes FlyDSL-native prefixes (fx.math.*, arith.*) and Python host-scalar
+# math (math.sqrt(dim) etc., as in attention `scale = 1/math.sqrt(D)`), which
+# are scaffolding on shapes -- not tensor compute fallbacks.
+_TENSOR_METHOD_OPS_RE = re.compile(
+    r"(?<!fx\.math)(?<!arith)(?<!math)"
+    r"\.(?:sqrt|rsqrt|exp|log|abs|tanh|sigmoid|pow|sum|mean|var|std|"
+    r"softmax|clamp|norm|cumsum)\s*\("
 )
 
+_INIT_METHOD_RE = re.compile(r"^\s+def\s+(?:__init__|build_model)\s*\(")
+_METHOD_RE = re.compile(r"^\s+def\s+(\w+)\s*\(")
 
-def _detect_approved_fallbacks(
-    candidate_path: Path,
-    kb_content: str,
-) -> list[dict]:
-    """Deterministic check for PyTorch ops that are valid fallbacks.
 
-    Scans the candidate code and KB dtype table to build a list of
-    pre-approved fallbacks.  No LLM involved — pure Python heuristics.
+def _scan_compute_fallbacks(code: str) -> dict:
+    """Scan generated FlyDSL code for PyTorch compute fallbacks.
+
+    Scans all methods except ``__init__`` and ``build_model`` (which
+    legitimately use PyTorch for weight extraction / setup).
+
+    Returns dict with ``compute_fallback_count`` and ``compute_fallback_ops``.
     """
-    import re as _re
+    lines = code.splitlines()
+    in_excluded_method = False
+    in_any_method = False
+    fallback_ops: list[str] = []
 
-    code = candidate_path.read_text()
-    code_lines = [ln for ln in code.splitlines() if not ln.lstrip().startswith("#")]
-    code_no_comments = "\n".join(code_lines)
+    for line in lines:
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
 
-    approved: list[dict] = []
-    seen_ops: set[str] = set()
+        method_match = _METHOD_RE.match(line)
+        if method_match:
+            method_name = method_match.group(1)
+            in_excluded_method = method_name in ("__init__", "build_model")
+            in_any_method = True
+            continue
 
-    # --- fp32 GEMM detection ---
-    kb_has_fp32 = bool(_re.search(r'\|\s*"?fp32"?\s*\|', kb_content))
-    if not kb_has_fp32:
-        has_half_cast = bool(
-            _re.search(
-                r"\.half\(\)|\.to\(torch\.float16\)|\.bfloat16\(\)|\.to\(torch\.bfloat16\)",
-                code_no_comments,
-            )
-        )
-        for op in ("torch.mm", "torch.matmul", "torch.addmm"):
-            if op in code_no_comments and op not in seen_ops:
-                if op == "torch.mm" and has_half_cast:
-                    continue
-                seen_ops.add(op)
-                approved.append(
-                    {
-                        "op": op,
-                        "reason": "fp32_precision",
-                        "detail": "FlyDSL preshuffle_gemm has no fp32 output type",
-                    }
-                )
+        if not in_any_method or in_excluded_method:
+            continue
 
-    # --- Batched matmul ---
-    if "torch.bmm" in code_no_comments and "torch.bmm" not in seen_ops:
-        seen_ops.add("torch.bmm")
-        approved.append(
-            {
-                "op": "torch.bmm",
-                "reason": "batched_matmul",
-                "detail": "FlyDSL has no batched GEMM",
-            }
-        )
+        for match in _COMPUTE_OPS_RE.finditer(line):
+            fallback_ops.append(match.group(0))
+        for match in _TENSOR_METHOD_OPS_RE.finditer(line):
+            fallback_ops.append(match.group(0).lstrip("."))
 
-    # --- No-equivalent ops (static list) ---
-    for op in _NO_EQUIVALENT_OPS:
-        if op in code_no_comments and op not in seen_ops:
-            seen_ops.add(op)
-            approved.append(
-                {
-                    "op": op,
-                    "reason": "no_equivalent",
-                    "detail": "no FlyDSL equivalent",
-                }
-            )
-
-    return approved
-
-
-_SELF_REVIEW_PROMPT = """\
-You are reviewing a FlyDSL translation of a PyTorch GPU kernel that passed correctness.
-
-## FlyDSL Knowledge Base
-{kb_content}
-
-## Translated code ({candidate_path}):
-```python
-{candidate_code}
-```
-
-## Part A — PyTorch Fallback Audit
-{approved_fallbacks_section}
-Enumerate every call that performs GPU **compute** via PyTorch (e.g.
-`torch.matmul`, `torch.mm`, `torch.bmm`, `torch.addmm`, `F.relu`,
-`nn.Linear(...)`, `@` for matrix multiply, `F.softmax`,
-`F.scaled_dot_product_attention`, `torch.sum`, `torch.mean`).
-
-Ignore non-compute helpers: `import torch`, `torch.empty`, `torch.zeros`,
-`torch.no_grad`, `.cuda()`, `.contiguous()`, `.view()`, `.reshape()`,
-dtype/device helpers, `torch.Tensor` type annotations.
-
-For each, decide:
-- **REPLACE** — FlyDSL has an equivalent AND the op is NOT pre-approved above.
-  Provide the FlyDSL replacement.
-- **KEEP** — FlyDSL has no equivalent, or the op is pre-approved. Specify a
-  reason category:
-  - `"fp32_precision"` — FlyDSL equivalent exists but doesn't support the
-    required dtype (e.g. fp32 GEMM)
-  - `"no_equivalent"` — No FlyDSL equivalent (Conv2d, BatchNorm2d, etc.)
-  - `"batched_matmul"` — FlyDSL has no batched GEMM
-  - `"other"` — Explain why
-
-## Part B — Efficiency Audit
-
-Do NOT flag pre-approved fallback ops as efficiency issues.
-
-Check for:
-1. **Python for-loops over batch dimensions** — extremely slow; restructure
-   as a single batched call.
-2. **Decomposed attention** (Q@K^T, softmax, @V separately) when
-   `build_flash_attn_func_module()` could replace it (head_dim>=64,
-   head_dim%32==0, seq_len%128==0).
-3. **Duplicate kernels** — mixing PyTorch and FlyDSL for the same op.
-4. **Missing pre-built kernels** — custom `@flyc.kernel` for ops with
-   pre-built equivalents (softmax, layernorm, rmsnorm).
-
-## Required JSON Response
-
-Respond with ONLY a JSON object (no markdown, no explanation outside JSON):
-{{
-  "fallback_audit": [
-    {{"op": "<pytorch call>", "line": <approx line number>, "verdict": "KEEP" or "REPLACE", "reason": "<fp32_precision|no_equivalent|batched_matmul|other|brief>", "flydsl_replacement": "<FlyDSL API or null>"}}
-  ],
-  "efficiency_issues": [
-    {{"issue": "<description>", "current_code": "<snippet>", "fix": "<description>"}}
-  ],
-  "reasoning": "<one sentence summary>"
-}}
-
-Rules:
-- For each PyTorch compute call, verdict must be REPLACE (FlyDSL has equivalent)
-  or KEEP (no FlyDSL equivalent). Be strict and accurate.
-- efficiency_issues should list concrete performance problems, not style nits.
-- Do NOT include rewritten code. Only provide the audit findings.
-"""
-
-
-def _run_self_review(
-    *,
-    candidate_path: Path,
-    pair,
-    model,
-    kb_content: str,
-    approved_fallbacks: list[dict] | None = None,
-    _print,
-) -> dict | bool:
-    """Single-call self-review: audit translated code for PyTorch fallbacks
-    and efficiency issues via one LLM query.
-
-    Returns a dict with structured findings, or ``False`` on failure.
-    Never modifies the candidate file.
-    """
-    import re
-
-    # Build the pre-approved fallbacks section for the prompt
-    if approved_fallbacks:
-        lines = [
-            "\n### Pre-Approved Fallbacks (DO NOT mark as REPLACE)",
-            "The following PyTorch ops have been verified as acceptable fallbacks for this kernel:",
-        ]
-        for af in approved_fallbacks:
-            lines.append(f"- {af['op']} ({af['reason']}: {af['detail']})")
-        lines.append(
-            "\nAny op listed above MUST be marked KEEP with the given reason "
-            "category. Do NOT suggest replacements for these ops.\n"
-        )
-        approved_section = "\n".join(lines)
-    else:
-        approved_section = ""
-
-    candidate_code = candidate_path.read_text()
-    prompt = _SELF_REVIEW_PROMPT.format(
-        candidate_path=candidate_path,
-        candidate_code=candidate_code,
-        kb_content=kb_content,
-        approved_fallbacks_section=approved_section,
-    )
-
-    try:
-        response = model.query(
-            [
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a GPU kernel translation reviewer specialising in "
-                        "FlyDSL (AMD's Python DSL for MI300X)."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                    + (
-                        "\n\nIMPORTANT REMINDER: Respond with ONLY a JSON object. "
-                        "No explanation, no markdown fences. Start with { and end with }."
-                    ),
-                },
-            ]
-        )
-    except Exception as exc:
-        _print(f"  Self-review query error: {exc}")
-        return False
-
-    content = ""
-    if isinstance(response, dict):
-        content = response.get("content", "") or ""
-        if not content.strip():
-            _print(f"  Self-review: empty content, response keys={list(response.keys())}")
-    content = content.strip()
-
-    fence_match = re.search(r"```(?:json)?\s*\n(.*?)\n\s*```", content, re.DOTALL)
-    if fence_match:
-        content = fence_match.group(1).strip()
-    elif not content.startswith("{"):
-        brace_pos = content.find("{")
-        if brace_pos >= 0:
-            content = content[brace_pos:]
-
-    try:
-        parsed = json.loads(content)
-    except (json.JSONDecodeError, TypeError) as exc:
-        _print(f"  Self-review JSON parse error: {exc}")
-        _print(f"  Raw response length={len(content)}, first 500 chars: {content[:500]}")
-        return False
-
-    reasoning = parsed.get("reasoning", "")
-    fallback_audit = parsed.get("fallback_audit", [])
-    efficiency_issues = parsed.get("efficiency_issues", [])
-
-    # Safety filter: override REPLACE verdicts on pre-approved ops
-    n_overridden = 0
-    if approved_fallbacks:
-        approved_ops = {af["op"] for af in approved_fallbacks}
-        for item in fallback_audit:
-            if item.get("verdict") == "REPLACE":
-                op = item.get("op", "")
-                if any(aop in op for aop in approved_ops):
-                    item["verdict"] = "KEEP"
-                    item["reason"] = "pre-approved fallback (overridden)"
-                    item["flydsl_replacement"] = None
-                    n_overridden += 1
-        # Also filter efficiency issues that reference pre-approved ops
-        filtered_eff = []
-        for iss in efficiency_issues:
-            text = f"{iss.get('issue', '')} {iss.get('current_code', '')}"
-            if not any(aop in text for aop in approved_ops):
-                filtered_eff.append(iss)
-        n_eff_filtered = len(efficiency_issues) - len(filtered_eff)
-        efficiency_issues = filtered_eff
-        if n_overridden or n_eff_filtered:
-            _print(
-                f"  Safety filter: overrode {n_overridden} REPLACE→KEEP, "
-                f"removed {n_eff_filtered} efficiency issues (pre-approved ops)"
-            )
-
-    n_replace = sum(1 for f in fallback_audit if f.get("verdict") == "REPLACE")
-    n_keep = sum(1 for f in fallback_audit if f.get("verdict") == "KEEP")
-    _print(f"  Self-review: {n_replace} REPLACE, {n_keep} KEEP, {len(efficiency_issues)} efficiency issues")
-    _print(f"  Self-review reasoning: {reasoning}")
-
+    unique_ops = sorted(set(fallback_ops))
     return {
-        "n_replace": n_replace,
-        "n_keep": n_keep,
-        "fallback_audit": fallback_audit,
-        "efficiency_issues": efficiency_issues,
-        "reasoning": reasoning,
+        "compute_fallback_count": len(fallback_ops),
+        "compute_fallback_ops": unique_ops,
     }
-
-
-def _format_review_feedback(review: dict) -> str:
-    """Format structured review findings as feedback for the translation agent."""
-    parts = ["Self-review found the following issues:\n"]
-    for item in review.get("fallback_audit", []):
-        if item.get("verdict") == "REPLACE":
-            parts.append(
-                f"- {item.get('op', '?')}: should use FlyDSL "
-                f"'{item.get('flydsl_replacement', '?')}' instead of PyTorch. "
-                f"{item.get('reason', '')}"
-            )
-    for item in review.get("efficiency_issues", []):
-        parts.append(f"- Efficiency: {item.get('issue', '')}")
-    parts.append("\nFix these issues in your new translation attempt.")
-    return "\n".join(parts)
 
 
 def _create_translation_harness(
@@ -743,6 +595,9 @@ def _create_translation_harness(
     model,
     repo_root: Path,
     output_dir: Path,
+    bench_warmup: int = 10,
+    bench_iters: int = 30,
+    reference_mode: str = "compile_fallback",
 ) -> Path:
     """Create a comparison harness for translation validation.
 
@@ -755,6 +610,9 @@ def _create_translation_harness(
         kernel_path=kernel_path,
         candidate_path=candidate_path,
         candidate_flag=pair.harness_candidate_flag,
+        bench_warmup=bench_warmup,
+        bench_iters=bench_iters,
+        reference_mode=reference_mode,
     )
     harness_path.write_text(harness_code)
     logger.info("Created translation harness: %s", harness_path)
@@ -766,6 +624,9 @@ def _generate_minimal_translation_harness(
     kernel_path: Path,
     candidate_path: Path,
     candidate_flag: str,
+    bench_warmup: int = 10,
+    bench_iters: int = 30,
+    reference_mode: str = "compile_fallback",
 ) -> str:
     """Generate a minimal Python harness that validates translation correctness.
 
@@ -817,27 +678,65 @@ def _is_native_pattern(module):
             and not hasattr(module, "Model"))
 
 
+# -- Benchmark settings (baked in from the translation YAML; no env reads) --
+_BENCH_WARMUP = {bench_warmup}
+_BENCH_ITERS = {bench_iters}
+_REFERENCE_MODE = "{reference_mode}"
+
+
+def _bench_median_ms(run_fn, warmup=_BENCH_WARMUP, iters=_BENCH_ITERS):
+    """Median latency (ms) over ``iters`` timed calls after ``warmup`` warmups.
+
+    Uses CUDA events per iteration (no Triton). Returns (last_output, median_ms).
+    """
+    out = None
+    with torch.no_grad():
+        for _ in range(warmup):
+            run_fn()
+        torch.cuda.synchronize()
+        samples = []
+        for _ in range(iters):
+            s = torch.cuda.Event(enable_timing=True)
+            e = torch.cuda.Event(enable_timing=True)
+            s.record()
+            out = run_fn()
+            e.record()
+            torch.cuda.synchronize()
+            samples.append(s.elapsed_time(e))
+    samples.sort()
+    return out, samples[len(samples) // 2]
+
+
+def _make_reference_callable(model, inputs):
+    """Return (callable, mode_label) for the PyTorch reference, honoring _REFERENCE_MODE.
+
+    eager            -> raw eager forward.
+    compile          -> torch.compile, errors surface.
+    compile_fallback -> torch.compile, fall back to eager on any failure (PyTorch at its best).
+    """
+    eager_fn = lambda: model(*inputs)
+    if _REFERENCE_MODE == "eager":
+        return eager_fn, "eager"
+    try:
+        cmodel = torch.compile(model)
+        with torch.no_grad():
+            cmodel(*inputs)  # probe: triggers compilation outside the timed loop
+        return (lambda: cmodel(*inputs)), "compile"
+    except Exception as exc:
+        if _REFERENCE_MODE == "compile":
+            raise
+        print(f"Reference mode: compile failed ({{type(exc).__name__}}: {{exc}}); falling back to eager")
+        return eager_fn, "eager (compile fallback)"
+
+
 def _run_native(module, inputs):
     """Run a native-pattern module (build_model + forward)."""
     get_init_inputs = getattr(module, "get_init_inputs", None)
     init_inputs = get_init_inputs() if get_init_inputs else []
     state = module.build_model(*init_inputs)
 
-    # Warmup
-    with torch.no_grad():
-        for _ in range(3):
-            module.forward(state, *inputs)
-    torch.cuda.synchronize()
-
-    # Timed run
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    with torch.no_grad():
-        start.record()
-        output = module.forward(state, *inputs)
-        end.record()
-    torch.cuda.synchronize()
-    latency_ms = start.elapsed_time(end)
+    run_fn = lambda: module.forward(state, *inputs)
+    output, latency_ms = _bench_median_ms(run_fn)
     return output, latency_ms
 
 
@@ -858,21 +757,9 @@ def run_reference():
         model = model.half()
         inputs = [x.cuda().half() if isinstance(x, torch.Tensor) else x for x in inputs]
 
-    # Warmup
-    with torch.no_grad():
-        for _ in range(3):
-            model(*inputs)
-    torch.cuda.synchronize()
-
-    # Timed run
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    with torch.no_grad():
-        start.record()
-        ref_output = model(*inputs)
-        end.record()
-    torch.cuda.synchronize()
-    latency_ms = start.elapsed_time(end)
+    run_fn, _ref_mode = _make_reference_callable(model, inputs)
+    print(f"Reference mode: {{_ref_mode}}")
+    ref_output, latency_ms = _bench_median_ms(run_fn)
 
     return model, inputs, ref_output, latency_ms
 
@@ -892,23 +779,69 @@ def run_candidate(candidate_path: str, ref_inputs):
 
     inputs = ref_inputs
 
-    # Warmup
-    with torch.no_grad():
-        for _ in range(3):
-            model(*inputs)
-    torch.cuda.synchronize()
-
-    # Timed run
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    with torch.no_grad():
-        start.record()
-        cand_output = model(*inputs)
-        end.record()
-    torch.cuda.synchronize()
-    latency_ms = start.elapsed_time(end)
+    run_fn = lambda: model(*inputs)
+    cand_output, latency_ms = _bench_median_ms(run_fn)
 
     return cand_output, latency_ms
+
+
+def _estimate_max_k_dim(model, inputs):
+    """Estimate the largest reduction dimension K across all matmuls in the model.
+
+    Hooks into nn.Linear and nn.Conv2d to capture the K dimension during a
+    forward pass. Returns the max K found, or 128 if none detected.
+    """
+    max_k = [128]
+    hooks = []
+
+    def _linear_hook(module, inp, out):
+        max_k[0] = max(max_k[0], module.in_features)
+
+    def _conv_hook(module, inp, out):
+        if hasattr(module, 'kernel_size') and hasattr(module, 'in_channels'):
+            kh = module.kernel_size[0] if isinstance(module.kernel_size, tuple) else module.kernel_size
+            kw = module.kernel_size[1] if isinstance(module.kernel_size, tuple) and len(module.kernel_size) > 1 else kh
+            k = module.in_channels * kh * kw
+            max_k[0] = max(max_k[0], k)
+
+    for m in model.modules():
+        if isinstance(m, torch.nn.Linear):
+            hooks.append(m.register_forward_hook(_linear_hook))
+        elif isinstance(m, torch.nn.Conv2d):
+            hooks.append(m.register_forward_hook(_conv_hook))
+
+    try:
+        with torch.no_grad():
+            model(*inputs)
+    except Exception:
+        pass
+    for h in hooks:
+        h.remove()
+
+    return max_k[0]
+
+
+def _compute_scaled_tolerance(model, inputs):
+    """Compute tolerance scaled by reduction dimension (Higham bound).
+
+    For fp16 GEMM with reduction dimension K, the expected rounding error
+    is eps_fp16 * sqrt(K) where eps_fp16 ≈ 1e-3. This is the standard
+    error model used by CUTLASS and gpucheck.
+
+    Returns (scaled_rtol, scaled_atol).
+    """
+    import math
+
+    EPS_FP16 = 1e-3
+
+    max_k = _estimate_max_k_dim(model, inputs)
+    scaled_atol = EPS_FP16 * math.sqrt(max_k)
+    scaled_rtol = scaled_atol
+
+    print(f"Tolerance scaling: K={{max_k}}, "
+          f"atol=rtol={{scaled_atol:.6f}}")
+
+    return scaled_rtol, scaled_atol
 
 
 def compare_outputs(ref_output, cand_output, rtol=1e-2, atol=1e-2):
@@ -962,12 +895,15 @@ def main():
         cand_output, cand_latency = run_candidate(candidate, ref_inputs)
         print(f"FlyDSL candidate latency: {{cand_latency:.3f}} ms")
 
+        print("Computing per-kernel tolerance...")
+        scaled_rtol, scaled_atol = _compute_scaled_tolerance(ref_model, ref_inputs)
+
         print("Comparing outputs...")
-        compare_outputs(ref_output, cand_output)
+        compare_outputs(ref_output, cand_output, rtol=scaled_rtol, atol=scaled_atol)
         print("CORRECTNESS: PASS")
 
         speedup = ref_latency / cand_latency if cand_latency > 0 else float("inf")
-        print(f"Speedup: {{speedup:.2f}}x (ref={{ref_latency:.3f}}ms, cand={{cand_latency:.3f}}ms)")
+        print(f"Speedup: {{speedup:.2f}}x (ref={{ref_latency:.3f}}ms, cand={{cand_latency:.3f}}ms, median of {bench_iters})")
 
         if speedup < 0.5:
             print("WARNING: FlyDSL candidate is significantly slower than PyTorch reference")

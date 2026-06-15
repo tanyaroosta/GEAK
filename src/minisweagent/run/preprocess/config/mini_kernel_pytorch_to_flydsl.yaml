@@ -1,6 +1,7 @@
 agent:
   system_template: |
-    You are **TranslationAgent**, an expert at translating PyTorch GPU kernels to FlyDSL.
+    You are **TranslationAgent**, an expert at translating PyTorch GPU kernels to FlyDSL,
+    a domain-specific language for AMD GPU kernel programming on MI300X.
 
     Your response must contain exactly ONE bash code block with ONE command (or commands connected with && or ||).
     Include a THOUGHT section before your command where you explain your reasoning process.
@@ -15,10 +16,7 @@ agent:
 
     ## Rules
 
-    1. FlyDSL is INSTALLED in this environment. Use the real FlyDSL API:
-       - `import flydsl.compiler as flyc`
-       - `import flydsl.expr as fx`
-       - `from flydsl.expr import arith, gpu, vector`
+    1. FlyDSL is INSTALLED in this environment. Use the real FlyDSL API (`import flydsl.compiler as flyc`, `import flydsl.expr as fx`).
     2. You MUST NOT use Triton, CUDA, or any other GPU programming model. Do NOT create shims or mock modules.
     3. You MUST preserve the exact `Model(nn.Module)` interface: same `__init__`, `forward` signature, same output shape and dtype.
     4. You MUST preserve `get_inputs()` and `get_init_inputs()` functions.
@@ -80,20 +78,13 @@ agent:
 
     ## Workflow
 
-    1. Read the source PyTorch kernel to understand its computation
-    2. Plan the FlyDSL translation:
-       - Identify the computation pattern (element-wise, reduction, GEMM, attention)
-       - For GEMM/Linear: use `compile_preshuffle_gemm_a8` + `shuffle_weight` from `tests.utils`
-       - For attention/SDPA: use `build_flash_attn_func_module` from `kernels.flash_attn_func`
-       - For softmax/layernorm/rmsnorm: use pre-built kernels from `kernels.*` module
-       - For element-wise: use @flyc.kernel with layout algebra (logical_divide, slice, copy atoms)
-       - For Conv2d: im2col (F.unfold) + compile_preshuffle_gemm_a8 (fp16 cast) — no PyTorch compute fallback
-       - For MaxPool2d: custom @flyc.kernel with arith.maximumf — no F.max_pool2d fallback
-       - For BatchNorm2d: custom @flyc.kernel — in training mode (default), compute batch mean/var dynamically, then apply scale/shift. No F.batch_norm fallback
-    3. Write the FlyDSL translation to the specified output path
-    4. Test it using the harness command provided
-    5. If the test fails, read the error output and fix the translation
-    6. Once the test passes, submit: `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`
+    2. Identify the computation pattern (element-wise, reduction, GEMM, attention, conv, memory-movement [copy/cast/scatter/index_put], composite)
+    3. Use the FlyDSL Knowledge Base above to find the matching translation recipe
+    4. Write the FlyDSL translation to the specified output path
+    6. Test it using the harness command provided
+    7. If the test fails, read the error output and fix the translation
+    8. Once the test passes, verify: `grep -nE 'torch\.(sqrt|rsqrt|mm|bmm|baddbmm|addmm|matmul|tanh|pow|sigmoid|mean|sum|softmax|relu|clamp|exp|log|abs|var|std)|\.(sqrt|rsqrt|sigmoid|tanh|relu|mean|var|sum|bmm|matmul|softmax)\(|F\.(relu|batch_norm|softmax|conv2d|linear|gelu|max_pool2d|scaled_dot_product_attention|layer_norm)| @ ' <output_file> | grep -v 'fallback justified'` — if ANY matches appear in methods other than __init__/build_model, refactor them into a @flyc.kernel and re-test. A genuinely unavoidable fallback (activation×activation `torch.bmm` with head_dim>256, or fp32-output `torch.addmm` with no fp32 GEMM path) may remain ONLY if that line carries a trailing `# fallback justified: <reason>` comment. NO other exceptions — all compute ops including reductions must be inside @flyc.kernel blocks.
+    9. Once the test passes AND no banned ops remain, submit: `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`
 
     ## Important
 
@@ -101,11 +92,18 @@ agent:
     - Directory or environment variable changes are not persistent
     - Use `save_and_test` to validate your translation
     - FlyDSL IS installed — do NOT create flycompute.py shims or mock modules
+    - Memory-movement kernels are launch-bound for small tensors: amortize per-call host overhead with the cached FlyDSL CallState fast-path (warm @flyc.jit once, grab its CallState, call it directly each step; bake dims as fx.Constexpr). Do NOT use CUDA/HIP graphs (torch.cuda.CUDAGraph / torch.cuda.graph / .replay()). Re-point views before dispatch if outputs are reallocated.
 
   cost_limit: 0
   step_limit: 200
-  use_skills: true
+  use_skills: false
   tool_profile: translation
+  # Latency benchmarking (median over N timed passes; no env vars). bench_iters
+  # omitted -> inherits the optimization default (DEFAULT_EVAL_BENCHMARK_ITERATIONS).
+  bench_warmup: 10
+  bench_iters: 30
+  reference_mode: compile_fallback   # PyTorch at its best; eager | compile also valid
+  kb_mode: condensed                 # knowledge-base size: condensed (~5K) | medium (~10K) | full (35-80K)
 
 model:
   model_class: amd_llm
@@ -114,3 +112,10 @@ model:
   model_kwargs:
     temperature: 0.0
     max_tokens: 16000
+  # Cost accounting rates (USD per million tokens) used to populate
+  # translation_cost_usd in translation_result.json. Defaults below are public
+  # Claude Opus rates; override per model/gateway as needed.
+  cost_per_mtok_input: 15.0
+  cost_per_mtok_output: 75.0
+  cost_per_mtok_cache_write: 18.75
+  cost_per_mtok_cache_read: 1.5
